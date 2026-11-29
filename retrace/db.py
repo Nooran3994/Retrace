@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS alerts (
     first_ts    REAL,
     last_ts     REAL,
     samples     TEXT,
-    acked       INTEGER DEFAULT 0
+    acked       INTEGER DEFAULT 0,
+    prevention  TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts (ts);

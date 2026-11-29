@@ -302,7 +302,11 @@ def session_stats(conn, since_days: int = 30) -> dict[str, Any]:
 
 
 def alert_summary(conn, since_days: int = 30) -> dict[str, Any]:
-    """Alerts by rule and by severity."""
+    """Alerts by rule and by severity, plus prevention outcomes.
+
+    Prevention data comes from the `prevention` column on the alerts
+    table, populated by the preventive enforcement layer in webui.py.
+    """
     since = _now() - since_days * 86400
     by_rule = conn.execute(
         "SELECT rule, COUNT(*) FROM alerts WHERE ts >= ? GROUP BY rule ORDER BY 2 DESC",
@@ -312,9 +316,25 @@ def alert_summary(conn, since_days: int = 30) -> dict[str, Any]:
         "SELECT severity, COUNT(*) FROM alerts WHERE ts >= ? GROUP BY severity ORDER BY 2 DESC",
         (since,),
     ).fetchall()
+
+    # Prevention outcomes breakdown
+    prev_rows = conn.execute(
+        "SELECT prevention, COUNT(*) FROM alerts WHERE ts >= ? GROUP BY prevention",
+        (since,),
+    ).fetchall()
+    prevention = {}
+    prevented_total = 0
+    for prev, count in prev_rows:
+        key = prev if prev else "(none)"
+        prevention[key] = count
+        if prev:
+            prevented_total += count
+
     return {
         "by_rule": [{"rule": r[0], "count": r[1]} for r in by_rule],
         "by_severity": dict(by_severity),
+        "prevention": prevention,
+        "prevented_total": prevented_total,
     }
 
 

@@ -55,6 +55,7 @@ PAGE = """<!doctype html>
     --text: #e6e9ef; --muted: #8b93a7; --accent: #4f8cff;
     --crit: #ff5c5c; --high: #ff9f43; --med: #ffd166; --info: #4f8cff;
     --ok: #6fdc8c; --border: #232a3a;
+    --prev: #9b5de5;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { background: var(--bg); color: var(--text); font: 14px/1.5 ui-monospace, "Cascadia Mono", Consolas, monospace; padding: 20px 24px; }
@@ -96,6 +97,8 @@ PAGE = """<!doctype html>
   .sev.high { background: #3a2a1a; color: var(--high); }
   .sev.medium { background: #3a3320; color: var(--med); }
   .sev.info { background: #1d2a3a; color: var(--info); }
+  .prev { font-size: 10px; padding: 2px 6px; border-radius: 8px; text-transform: uppercase; font-weight: 600; background: #2a1b3a; color: var(--prev); }
+  .prev.none { background: #1a1f2b; color: var(--muted); }
   input[type=search], select { background: var(--panel2); border: 1px solid #2a3245; color: var(--text); padding: 6px 10px; border-radius: 6px; font: inherit; }
   input[type=search] { width: 220px; }
   button { background: var(--panel2); border: 1px solid #2a3245; color: var(--text); padding: 6px 12px; border-radius: 6px; cursor: pointer; font: inherit; }
@@ -196,6 +199,7 @@ PAGE = """<!doctype html>
   <div class="toolbar">
     <button onclick="runDetect()">Run detectors now</button>
     <span class="muted">Detectors scan recent commands for risky patterns (secrets, destructive ops, sudo).</span>
+    <span class="muted">SELinux AVC denials from /var/log/audit/audit.log are also surfaced.</span>
   </div>
   <div id="alerts"><div class="empty">No alerts yet.</div></div>
 </div>
@@ -575,8 +579,10 @@ async function loadAlerts(){
     box.innerHTML = a.map(al =>
       '<div class="alert ' + (al.acked ? "acked" : "") + '" id="al-' + al.id + '">' +
       '<span class="sev ' + al.severity + '">' + al.severity + "</span>" +
+      '<span class="prev ' + (al.prevention ? "applied" : "none") + '">' + (al.prevention ? "prevented" : "—") + "</span>" +
       "<div class='msg'><b>" + esc(al.rule) + "</b> — " + esc(al.message) +
-      (al.count > 1 ? " <span class='muted'>(×" + al.count + ")</span>" : "") + "</div>" +
+      (al.count > 1 ? " <span class='muted'>(×" + al.count + ")</span>" : "") +
+      (al.prevention ? " <span class='muted'>[" + esc(al.prevention) + "]</span>" : "") + "</div>" +
       "<span class='ts'>" + fmt(al.last_ts) + "</span>" +
       (al.acked ? "" : '<button data-ack="' + al.id + '">ack</button>') +
       "</div>").join("");
@@ -1185,9 +1191,63 @@ def records_for_api(conn, limit: int = 100, q: str = "") -> list[dict]:
 
 
 def run_detect(conn) -> list[dict]:
-    from .detectors import detect
+    from .detectors import detect, detect_selinux
 
     alerts = detect(conn, since_minutes=60, limit=5000)
+
+    # Also surface SELinux AVC denials from the audit log
+    selinux_alerts = detect_selinux(since_minutes=60, limit=200)
+    alerts.extend(selinux_alerts)
+
+    # Sort: critical first, then high/medium/info, then by recency
+    order = {"critical": 0, "high": 1, "medium": 2, "info": 3}
+    alerts.sort(key=lambda a: (order.get(a["severity"], 9), -a["last_ts"]))
+
+    # Wire preventive enforcement (SELinux MAC layer)
+    try:
+        from .preventive import (
+            PreventiveManager, SELinuxBackend, DetectionEvent,
+            Verdict, Severity,
+        )
+        selinux = SELinuxBackend()
+        manager = PreventiveManager(
+            backends={"selinux": selinux},
+            severity_map={
+                "critical": ["kill_session", "block_egress", "deny"],
+                "high": ["quarantine", "deny"],
+                "medium": ["deny"],
+                "low": [],
+                "info": [],
+            },
+        )
+        prevention_results = []
+        for a in alerts:
+            event = DetectionEvent(
+                command=(a.get("samples") or [""])[0],
+                verdict=Verdict.BLOCK if a["severity"] in ("high", "critical") else Verdict.QUARANTINE,
+                severity=Severity(a["severity"]),
+                rule_id=a["rule"],
+                confidence=1.0,
+                timestamp=str(a.get("last_ts", "")),
+            )
+            results = manager.enforce(event)
+            prevention_results.extend(results)
+            # Store the prevention outcome on the alert so the UI can show it
+            if results:
+                # Join action outcomes into a short summary string
+                summary_parts = []
+                for r in results:
+                    status = "ok" if r.success else "fail"
+                    summary_parts.append(f"{r.action}:{status}")
+                a["prevention"] = "; ".join(summary_parts)
+            else:
+                a["prevention"] = None
+        summary["preventions"] = len(prevention_results)
+    except Exception:
+        # Prevention is best-effort; never break detection because of it.
+        for a in alerts:
+            a["prevention"] = None
+
     inserted = []
     for a in alerts:
         rid = insert_alert(conn, a)
@@ -1198,11 +1258,11 @@ def run_detect(conn) -> list[dict]:
 def alerts_for_api(conn, since_minutes: int = 1440) -> list[dict]:
     since = time.time() - since_minutes * 60
     rows = conn.execute(
-        "SELECT id, ts, rule, severity, message, count, first_ts, last_ts, acked "
+        "SELECT id, ts, rule, severity, message, count, first_ts, last_ts, acked, prevention "
         "FROM alerts WHERE ts >= ? ORDER BY ts DESC LIMIT 200",
         (since,),
     ).fetchall()
-    cols = ["id", "ts", "rule", "severity", "message", "count", "first_ts", "last_ts", "acked"]
+    cols = ["id", "ts", "rule", "severity", "message", "count", "first_ts", "last_ts", "acked", "prevention"]
     return [dict(zip(cols, r)) for r in rows]
 
 
@@ -1211,8 +1271,8 @@ def insert_alert(conn, alert: dict) -> str:
 
     rid = uuid.uuid4().hex[:12]
     conn.execute(
-        "INSERT INTO alerts (id, ts, rule, severity, message, count, first_ts, last_ts, samples, acked) "
-        "VALUES (?,?,?,?,?,?,?,?,?,0)",
+        "INSERT INTO alerts (id, ts, rule, severity, message, count, first_ts, last_ts, samples, acked, prevention) "
+        "VALUES (?,?,?,?,?,?,?,?,?,0,?)",
         (
             rid,
             time.time(),
@@ -1223,6 +1283,7 @@ def insert_alert(conn, alert: dict) -> str:
             alert.get("first_ts"),
             alert.get("last_ts"),
             json.dumps(alert.get("samples", [])),
+            alert.get("prevention"),
         ),
     )
     conn.commit()

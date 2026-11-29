@@ -269,3 +269,237 @@ def write_default_config(path: Path | None = None) -> Path:
             encoding="utf-8",
         )
     return path
+
+# ---------------------------------------------------------------------------
+# SELinux audit-log detector
+# ---------------------------------------------------------------------------
+
+SELINUX_AUDIT_LOG = Path("/var/log/audit/audit.log")
+
+_AVC_RE = re.compile(
+    r'avc:\s+denied\s+\{\s*(?P<op>[^}]+)\s*\}'
+    r'(?:.*?for\s+pid=(?P<pid>\d+))?'
+    r'(?:.*?comm="(?P<comm>[^"]+)")?'
+    r'(?:.*?path="(?P<path>[^"]+)")?'
+    r'(?:.*?name="(?P<name>[^"]+)")?'
+    r'(?:.*?scontext=(?P<scontext>\S+))?'
+    r'(?:.*?tcontext=(?P<tcontext>\S+))?'
+    r'(?:.*?tclass=(?P<tclass>\S+))?',
+    re.IGNORECASE,
+)
+_AUDIT_TS_RE = re.compile(r'audit\((?P<ts>\d+\.\d+):')
+
+
+def _parse_avc_line(line: str, cutoff: float) -> dict | None:
+    """Parse a single audit.log AVC denial line into an alert dict."""
+    if "avc: denied" not in line:
+        return None
+
+    m = _AVC_RE.search(line)
+    if not m:
+        return None
+
+    # Extract timestamp from msg=audit(TS.SEQ)
+    ts_match = _AUDIT_TS_RE.search(line)
+    ts = float(ts_match.group("ts")) if ts_match else time.time()
+    if ts < cutoff:
+        return None
+
+    op = (m.group("op") or "").strip()
+    comm = m.group("comm") or "unknown"
+    path = m.group("path") or m.group("name") or ""
+    pid = m.group("pid")
+    scontext = m.group("scontext") or ""
+    tcontext = m.group("tcontext") or ""
+    tclass = m.group("tclass") or ""
+
+    detail_parts = [f"op={op}"]
+    if comm:
+        detail_parts.append(f"comm={comm}")
+    if path:
+        detail_parts.append(f"path={path}")
+    if pid:
+        detail_parts.append(f"pid={pid}")
+    if tcontext:
+        detail_parts.append(f"tcontext={tcontext}")
+    if tclass:
+        detail_parts.append(f"tclass={tclass}")
+
+    return {
+        "rule": "selinux-avc-denial",
+        "severity": "high",
+        "message": f"SELinux AVC denial: {op} on {path or comm} ({', '.join(detail_parts[1:])})",
+        "count": 1,
+        "first_ts": ts,
+        "last_ts": ts,
+        "samples": [f"{comm} {path}".strip()],
+        "metadata": {
+            "pid": int(pid) if pid else None,
+            "comm": comm,
+            "path": path,
+            "op": op,
+            "scontext": scontext,
+            "tcontext": tcontext,
+            "tclass": tclass,
+        },
+    }
+
+
+def detect_selinux(
+    since_minutes: int = 60,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    """Parse SELinux audit log for AVC denials and return alert dicts.
+
+    Reads /var/log/audit/audit.log directly (offline, local-only).
+    Returns alerts in the same shape as detectors.evaluate() so they can
+    be inserted into the alerts table and fed to the preventive manager.
+    """
+    if not SELINUX_AUDIT_LOG.exists():
+        return []
+
+    cutoff = time.time() - since_minutes * 60
+    alerts: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    try:
+        with open(SELINUX_AUDIT_LOG, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                alert = _parse_avc_line(line, cutoff)
+                if not alert:
+                    continue
+                # Deduplicate identical denials within the window
+                dedup_key = (
+                    alert["metadata"].get("comm"),
+                    alert["metadata"].get("op"),
+                    alert["metadata"].get("path"),
+                )
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                alerts.append(alert)
+                if len(alerts) >= limit:
+                    break
+    except (OSError, PermissionError):
+        # Audit log may not be readable without root — degrade gracefully.
+        return []
+
+    alerts.sort(key=lambda a: -a["last_ts"])
+    return alerts
+
+# ---------------------------------------------------------------------------
+# SELinux audit-log detector
+# ---------------------------------------------------------------------------
+
+SELINUX_AUDIT_LOG = Path("/var/log/audit/audit.log")
+
+_AVC_RE = re.compile(
+    r'avc:\s+denied\s+\{\s*(?P<op>[^}]+)\s*\}'
+    r'(?:.*?for\s+pid=(?P<pid>\d+))?'
+    r'(?:.*?comm="(?P<comm>[^"]+)")?'
+    r'(?:.*?path="(?P<path>[^"]+)")?'
+    r'(?:.*?name="(?P<name>[^"]+)")?'
+    r'(?:.*?scontext=(?P<scontext>\S+))?'
+    r'(?:.*?tcontext=(?P<tcontext>\S+))?'
+    r'(?:.*?tclass=(?P<tclass>\S+))?',
+    re.IGNORECASE,
+)
+_AUDIT_TS_RE = re.compile(r'audit\((?P<ts>\d+\.\d+):')
+
+
+def _parse_avc_line(line: str, cutoff: float) -> dict | None:
+    """Parse a single audit.log AVC denial line into an alert dict."""
+    if "avc: denied" not in line:
+        return None
+
+    m = _AVC_RE.search(line)
+    if not m:
+        return None
+
+    # Extract timestamp from msg=audit(TS.SEQ)
+    ts_match = _AUDIT_TS_RE.search(line)
+    ts = float(ts_match.group("ts")) if ts_match else time.time()
+    if ts < cutoff:
+        return None
+
+    op = (m.group("op") or "").strip()
+    comm = m.group("comm") or "unknown"
+    path = m.group("path") or m.group("name") or ""
+    pid = m.group("pid")
+    scontext = m.group("scontext") or ""
+    tcontext = m.group("tcontext") or ""
+    tclass = m.group("tclass") or ""
+
+    detail_parts = [f"op={op}"]
+    if comm:
+        detail_parts.append(f"comm={comm}")
+    if path:
+        detail_parts.append(f"path={path}")
+    if pid:
+        detail_parts.append(f"pid={pid}")
+    if tcontext:
+        detail_parts.append(f"tcontext={tcontext}")
+    if tclass:
+        detail_parts.append(f"tclass={tclass}")
+
+    return {
+        "rule": "selinux-avc-denial",
+        "severity": "high",
+        "message": f"SELinux AVC denial: {op} on {path or comm} ({', '.join(detail_parts[1:])})",
+        "count": 1,
+        "first_ts": ts,
+        "last_ts": ts,
+        "samples": [f"{comm} {path}".strip()],
+        "metadata": {
+            "pid": int(pid) if pid else None,
+            "comm": comm,
+            "path": path,
+            "op": op,
+            "scontext": scontext,
+            "tcontext": tcontext,
+            "tclass": tclass,
+        },
+    }
+
+
+def detect_selinux(
+    since_minutes: int = 60,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    """Parse SELinux audit log for AVC denials and return alert dicts.
+
+    Reads /var/log/audit/audit.log directly (offline, local-only).
+    Returns alerts in the same shape as detectors.evaluate() so they can
+    be inserted into the alerts table and fed to the preventive manager.
+    """
+    if not SELINUX_AUDIT_LOG.exists():
+        return []
+
+    cutoff = time.time() - since_minutes * 60
+    alerts: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    try:
+        with open(SELINUX_AUDIT_LOG, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                alert = _parse_avc_line(line, cutoff)
+                if not alert:
+                    continue
+                # Deduplicate identical denials within the window
+                dedup_key = (
+                    alert["metadata"].get("comm"),
+                    alert["metadata"].get("op"),
+                    alert["metadata"].get("path"),
+                )
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                alerts.append(alert)
+                if len(alerts) >= limit:
+                    break
+    except (OSError, PermissionError):
+        # Audit log may not be readable without root — degrade gracefully.
+        return []
+
+    alerts.sort(key=lambda a: -a["last_ts"])
+    return alerts

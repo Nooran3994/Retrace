@@ -46,7 +46,8 @@ def _seed(conn: sqlite3.Connection) -> None:
             first_ts    REAL,
             last_ts     REAL,
             samples     TEXT,
-            acked       INTEGER DEFAULT 0
+            acked       INTEGER DEFAULT 0,
+            prevention  TEXT
         );
         """
     )
@@ -62,10 +63,11 @@ def _seed(conn: sqlite3.Connection) -> None:
         ],
     )
     conn.executemany(
-        "INSERT INTO alerts VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO alerts VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         [
-            ("a1", now + 10, "sudo-use", "high", "sudo used", 1, now + 10, now + 10, None, 0),
-            ("a2", now + 11, "high-entropy", "critical", "secret flagged", 1, now + 11, now + 11, None, 1),
+            ("a1", now + 10, "sudo-use", "high", "sudo used", 1, now + 10, now + 10, None, 0, "kill_session:ok; deny:ok"),
+            ("a2", now + 11, "high-entropy", "critical", "secret flagged", 1, now + 11, now + 11, None, 1, None),
+            ("a3", now + 12, "network-scan", "medium", "port scan detected", 1, now + 12, now + 12, None, 0, "deny:ok"),
         ],
     )
     conn.commit()
@@ -102,7 +104,7 @@ class ReportsTestCase(unittest.TestCase):
         self.assertEqual(o["total"], 5)
         self.assertEqual(o["hosts"], 2)          # localhost, remote
         self.assertEqual(o["sessions"], 3)       # s1, s2, s3
-        self.assertEqual(o["alerts_open"], 1)
+        self.assertEqual(o["alerts_open"], 2)    # a1 and a3 are un-acked
         self.assertEqual(o["failures"], 1)       # sudo apt update -> exit 100
         self.assertEqual(o["by_source"]["history"], 4)
         self.assertEqual(o["by_shell"]["bash"], 4)
@@ -121,6 +123,18 @@ class ReportsTestCase(unittest.TestCase):
         self.assertEqual(payload["entropy"]["flagged"], 1)
         self.assertEqual(payload["entropy"]["recent"][0]["command"], "echo '<script>alert(1)</script>'")
 
+    def test_json_prevention_breakdown(self):
+        payload = json.loads(make_json(self.conn))
+        alerts = payload["alerts"]
+        self.assertIn("prevention", alerts)
+        self.assertIn("prevented_total", alerts)
+        prev = alerts["prevention"]
+        # a1 has "kill_session:ok; deny:ok", a3 has "deny:ok", a2 has None
+        self.assertEqual(prev["kill_session:ok; deny:ok"], 1)
+        self.assertEqual(prev["deny:ok"], 1)
+        self.assertEqual(prev["(none)"], 1)
+        self.assertEqual(alerts["prevented_total"], 2)
+
     # ------------------------------------------------------------------
     # CSV
     # ------------------------------------------------------------------
@@ -129,13 +143,21 @@ class ReportsTestCase(unittest.TestCase):
         reader = csv.reader(io.StringIO(out))
         rows = list(reader)
         self.assertEqual(rows[0], ["timestamp", "source", "shell", "command", "cwd", "exit_code", "duration_ms", "host", "git_repo", "git_branch"])
-        self.assertEqual(len(rows) - 1, 5)  # header + 5 records
-        # range_query returns ts DESC: first row is most recent
-        self.assertEqual(rows[1][3], "echo '<script>alert(1)</script>'")
+        cmd_rows = [r for r in rows if len(r) == 10]
+        self.assertEqual(len(cmd_rows) - 1, 5)  # header + 5 records
+        # range_query returns ts DESC: first data row is most recent
+        self.assertEqual(cmd_rows[1][3], "echo '<script>alert(1)</script>'")
 
     def test_csv_quotes_comma_in_command(self):
         out = make_csv(self.conn)
         self.assertIn("fix", out)
+
+    def test_csv_prevention_section(self):
+        out = make_csv(self.conn)
+        self.assertIn("SECTION: prevention outcomes", out)
+        self.assertIn("kill_session:ok; deny:ok", out)
+        self.assertIn("deny:ok", out)
+        self.assertIn("(none)", out)
 
     # ------------------------------------------------------------------
     # HTML
@@ -155,6 +177,13 @@ class ReportsTestCase(unittest.TestCase):
         self.assertIn("Top Commands", html)
         self.assertIn("Failures by Exit Code", html)
         self.assertIn("High-Entropy Commands", html)
+
+    def test_html_prevention_section(self):
+        html = make_html_report(self.conn)
+        self.assertIn("Prevention Outcomes", html)
+        self.assertIn("kill_session:ok; deny:ok", html)
+        self.assertIn("deny:ok", html)
+        self.assertIn("Total prevented: 2", html)
 
     def test_html_escapes_script_tag(self):
         html = make_html_report(self.conn)
@@ -183,6 +212,8 @@ class ReportsTestCase(unittest.TestCase):
             self.assertEqual(payload["overview"]["total"], 0)
             self.assertEqual(payload["overview"]["failures"], 0)
             self.assertEqual(payload["top_commands"], [])
+            self.assertEqual(payload["alerts"]["prevention"], {})
+            self.assertEqual(payload["alerts"]["prevented_total"], 0)
         finally:
             empty.close()
 
@@ -217,7 +248,8 @@ def _seed_schema_only(conn: sqlite3.Connection) -> None:
             first_ts    REAL,
             last_ts     REAL,
             samples     TEXT,
-            acked       INTEGER DEFAULT 0
+            acked       INTEGER DEFAULT 0,
+            prevention  TEXT
         );
         """
     )
