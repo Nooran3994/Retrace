@@ -10,7 +10,7 @@ in the dashboard and the numbers in a downloaded report always agree.
 
 Public API:
     make_html_report(conn, since_days=30)         -> str  (full standalone HTML)
-    make_csv(conn, since_days=30, limit=5000)     -> str  (CSV of records)
+    make_csv(conn, since_days=30, limit=5000)     -> str  (CSV of records + prevention section)
     make_json(conn, since_days=30)                -> str  (full_report() JSON)
 """
 
@@ -189,6 +189,17 @@ def make_html_report(conn, since_days: int = 30) -> str:
         for item in sorted(by_rule, key=lambda kv: -kv.get("count", 0))
     ) or '<tr><td colspan="2" class="empty">No alerts in range.</td></tr>'
 
+    # ---- prevention outcomes ----------------------------------------------
+    prev = alerts.get("prevention", {}) if isinstance(alerts, dict) else {}
+    prev_total = alerts.get("prevented_total", 0) if isinstance(alerts, dict) else 0
+    if prev:
+        prev_rows = "".join(
+            f"<tr><td>{_esc(k)}</td><td class='num'>{v}</td></tr>"
+            for k, v in sorted(prev.items(), key=lambda kv: -kv[1])
+        )
+    else:
+        prev_rows = '<tr><td colspan="2" class="empty">No prevention data.</td></tr>'
+
     # ---- hourly / weekday -------------------------------------------------
     hourly = data.get("hourly", [])
     if hourly:
@@ -313,6 +324,18 @@ def make_html_report(conn, since_days: int = 30) -> str:
   </div>
 </div>
 
+<h2>Prevention Outcomes</h2>
+<div class="two">
+  <div>
+    <table><thead><tr><th>Prevention</th><th class="num">Alerts</th></tr></thead><tbody>{prev_rows}</tbody></table>
+    <p class="muted" style="margin-top:4px;font-size:11px">Total prevented: {prev_total}</p>
+  </div>
+  <div>
+    <p class="muted">Prevention actions are applied via SELinux (kill session, block egress, deny).
+    Alerts with no prevention recorded were detected but not blocked.</p>
+  </div>
+</div>
+
 <div class="two">
   <div>
     <h2>Hourly Profile</h2>
@@ -339,7 +362,12 @@ def make_html_report(conn, since_days: int = 30) -> str:
 
 
 def make_csv(conn, since_days: int = 30, limit: int = 5000) -> str:
-    """CSV export of filtered records. Deterministic ordering (ts DESC)."""
+    """CSV export of filtered records plus a prevention outcomes section.
+
+    Command records come first (ts DESC), then a blank separator row,
+    then a prevention outcomes block listing each distinct prevention
+    value and how many alerts carried it.
+    """
     rows = range_query(conn, since_days=since_days, limit=limit)
     out = io.StringIO()
     writer = csv.writer(out)
@@ -361,9 +389,27 @@ def make_csv(conn, since_days: int = 30, limit: int = 5000) -> str:
                 r.get("git_branch", ""),
             ]
         )
+
+    # Prevention outcomes section
+    since = time.time() - since_days * 86400
+    prev_rows = conn.execute(
+        "SELECT prevention, COUNT(*) FROM alerts WHERE ts >= ? GROUP BY prevention",
+        (since,),
+    ).fetchall()
+    if prev_rows:
+        writer.writerow([])
+        writer.writerow(["SECTION: prevention outcomes"])
+        writer.writerow(["prevention", "count"])
+        for prev, count in prev_rows:
+            writer.writerow([prev if prev else "(none)", count])
+
     return out.getvalue()
 
 
 def make_json(conn, since_days: int = 30) -> str:
-    """Full analytics payload as pretty JSON."""
+    """Full analytics payload as pretty JSON.
+
+    Includes the prevention breakdown under `alerts.prevention` and
+    `alerts.prevented_total` (see alert_summary in analytics.py).
+    """
     return json.dumps(full_report(conn, since_days=since_days), indent=2, default=str)
