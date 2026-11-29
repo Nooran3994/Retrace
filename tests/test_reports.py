@@ -46,7 +46,8 @@ def _seed(conn: sqlite3.Connection) -> None:
             first_ts    REAL,
             last_ts     REAL,
             samples     TEXT,
-            acked       INTEGER DEFAULT 0
+            acked       INTEGER DEFAULT 0,
+            prevention  TEXT
         );
         """
     )
@@ -62,10 +63,10 @@ def _seed(conn: sqlite3.Connection) -> None:
         ],
     )
     conn.executemany(
-        "INSERT INTO alerts VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO alerts VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         [
-            ("a1", now + 10, "sudo-use", "high", "sudo used", 1, now + 10, now + 10, None, 0),
-            ("a2", now + 11, "high-entropy", "critical", "secret flagged", 1, now + 11, now + 11, None, 1),
+            ("a1", now + 10, "sudo-use", "high", "sudo used", 1, now + 10, now + 10, None, 0, None),
+            ("a2", now + 11, "high-entropy", "critical", "secret flagged", 1, now + 11, now + 11, None, 1, None),
         ],
     )
     conn.commit()
@@ -217,7 +218,8 @@ def _seed_schema_only(conn: sqlite3.Connection) -> None:
             first_ts    REAL,
             last_ts     REAL,
             samples     TEXT,
-            acked       INTEGER DEFAULT 0
+            acked       INTEGER DEFAULT 0,
+            prevention  TEXT
         );
         """
     )
