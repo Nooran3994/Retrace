@@ -99,6 +99,12 @@ CREATE TABLE IF NOT EXISTS summary_cmd_day (
     count   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (day, command)
 );
+CREATE TABLE IF NOT EXISTS summary_hosts (
+    host    TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS summary_sessions (
+    session_id    TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS summary_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -146,92 +152,165 @@ def refresh_summaries(conn, force: bool = False) -> int:
         if max_ts <= last:
             return 0
 
-        cur = conn.execute(
-            "SELECT ts, source, shell, command, cwd, exit_code, duration_ms, "
-            "git_repo, git_branch, git_dirty, entropy "
-            "FROM commands WHERE ts > ?",
+        # SQL-based aggregation — orders of magnitude faster than Python row-by-row
+        hour_expr = "CAST(ts / 3600 AS INTEGER)"
+
+        conn.execute(
+            f"INSERT INTO summary_ts (hour, count) "
+            f"SELECT {hour_expr}, COUNT(*) FROM commands WHERE ts > ? "
+            f"GROUP BY {hour_expr} "
+            f"ON CONFLICT(hour) DO UPDATE SET count=count+excluded.count",
             (last,),
         )
 
-        ts_agg: dict[int, int] = {}
-        usage_agg: dict[tuple, int] = {}
-        src_agg: dict[tuple, int] = {}
-        shell_agg: dict[tuple, int] = {}
-        exit_agg: dict[tuple, int] = {}
-        ent_agg: dict[tuple, int] = {}
-        dir_agg: dict[tuple, int] = {}
-        git_agg: dict[tuple, int] = {}
-        dur_agg: dict[tuple, int] = {}
-        cmd_day_agg: dict[tuple, int] = {}
+        conn.execute(
+            f"INSERT INTO summary_usage (hour, cmd_name, count) "
+            f"SELECT {hour_expr}, lower(coalesce(substr(command, 1, instr(command || ' ', ' ') - 1), '')), COUNT(*) "
+            f"FROM commands WHERE ts > ? AND command != '' "
+            f"GROUP BY {hour_expr}, lower(coalesce(substr(command, 1, instr(command || ' ', ' ') - 1), '')) "
+            f"ON CONFLICT(hour, cmd_name) DO UPDATE SET count=count+excluded.count",
+            (last,),
+        )
 
-        for ts, source, shell, command, cwd, exit_code, dur_ms, repo, branch, dirty, entropy in cur:
-            hour = int(ts // 3600)
-            src = source or ""
-            sh = shell or ""
-            name = _first_token(command or "")
-            cw = cwd or ""
-            code = _EXIT_NULL if exit_code is None else int(exit_code)
-            repo = repo or ""
-            branch = branch or ""
-            d = 1 if dirty else 0
-            ent = 1 if entropy else 0
+        conn.execute(
+            f"INSERT INTO summary_src (hour, source, count) "
+            f"SELECT {hour_expr}, coalesce(source, ''), COUNT(*) FROM commands WHERE ts > ? "
+            f"GROUP BY {hour_expr}, coalesce(source, '') "
+            f"ON CONFLICT(hour, source) DO UPDATE SET count=count+excluded.count",
+            (last,),
+        )
 
-            ts_agg[hour] = ts_agg.get(hour, 0) + 1
-            uk = (hour, name)
-            usage_agg[uk] = usage_agg.get(uk, 0) + 1
-            sk = (hour, src)
-            src_agg[sk] = src_agg.get(sk, 0) + 1
-            shk = (hour, sh)
-            shell_agg[shk] = shell_agg.get(shk, 0) + 1
-            ek = (hour, code)
-            exit_agg[ek] = exit_agg.get(ek, 0) + 1
-            entk = (hour, ent)
-            ent_agg[entk] = ent_agg.get(entk, 0) + 1
-            dk = (hour, cw)
-            dir_agg[dk] = dir_agg.get(dk, 0) + 1
-            gk = (hour, repo, branch, d)
-            git_agg[gk] = git_agg.get(gk, 0) + 1
+        conn.execute(
+            f"INSERT INTO summary_shell (hour, shell, count) "
+            f"SELECT {hour_expr}, coalesce(shell, ''), COUNT(*) FROM commands WHERE ts > ? "
+            f"GROUP BY {hour_expr}, coalesce(shell, '') "
+            f"ON CONFLICT(hour, shell) DO UPDATE SET count=count+excluded.count",
+            (last,),
+        )
 
-            if dur_ms is not None and dur_ms >= 0:
-                bucket = min(int(dur_ms // _DUR_BUCKET_MS), _DUR_MAX_BUCKET)
-                duk = (hour, bucket)
-                dur_agg[duk] = dur_agg.get(duk, 0) + 1
+        conn.execute(
+            f"INSERT INTO summary_exit (hour, exit_code, count) "
+            f"SELECT {hour_expr}, coalesce(exit_code, -1), COUNT(*) FROM commands WHERE ts > ? "
+            f"GROUP BY {hour_expr}, coalesce(exit_code, -1) "
+            f"ON CONFLICT(hour, exit_code) DO UPDATE SET count=count+excluded.count",
+            (last,),
+        )
 
-            day = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
-            ck = (day, command or "")
-            cmd_day_agg[ck] = cmd_day_agg.get(ck, 0) + 1
+        conn.execute(
+            f"INSERT INTO summary_ent (hour, entropy, count) "
+            f"SELECT {hour_expr}, CASE WHEN entropy = 1 THEN 1 ELSE 0 END, COUNT(*) FROM commands WHERE ts > ? "
+            f"GROUP BY {hour_expr}, CASE WHEN entropy = 1 THEN 1 ELSE 0 END "
+            f"ON CONFLICT(hour, entropy) DO UPDATE SET count=count+excluded.count",
+            (last,),
+        )
 
-        def upsert(table, cols, data, conflict_cols):
-            if not data:
-                return
-            placeholders = ",".join("?" * (len(cols) + 1))
-            conflict = ",".join(conflict_cols)
-            rows = []
-            for k, v in data.items():
-                key = k if isinstance(k, tuple) else (k,)
-                rows.append((*key, v))
-            conn.executemany(
-                f"INSERT INTO {table} ({','.join(cols)}, count) VALUES ({placeholders}) "
-                f"ON CONFLICT({conflict}) DO UPDATE SET count=count+excluded.count",
-                rows,
-            )
+        conn.execute(
+            f"INSERT INTO summary_dir (hour, cwd, count) "
+            f"SELECT {hour_expr}, coalesce(cwd, ''), COUNT(*) FROM commands WHERE ts > ? "
+            f"GROUP BY {hour_expr}, coalesce(cwd, '') "
+            f"ON CONFLICT(hour, cwd) DO UPDATE SET count=count+excluded.count",
+            (last,),
+        )
 
-        upsert("summary_ts", ["hour"], ts_agg, ["hour"])
-        upsert("summary_usage", ["hour", "cmd_name"], usage_agg, ["hour", "cmd_name"])
-        upsert("summary_src", ["hour", "source"], src_agg, ["hour", "source"])
-        upsert("summary_shell", ["hour", "shell"], shell_agg, ["hour", "shell"])
-        upsert("summary_exit", ["hour", "exit_code"], exit_agg, ["hour", "exit_code"])
-        upsert("summary_ent", ["hour", "entropy"], ent_agg, ["hour", "entropy"])
-        upsert("summary_dir", ["hour", "cwd"], dir_agg, ["hour", "cwd"])
-        upsert("summary_git", ["hour", "repo", "branch", "dirty"], git_agg, ["hour", "repo", "branch", "dirty"])
-        upsert("summary_dur", ["hour", "bucket"], dur_agg, ["hour", "bucket"])
-        upsert("summary_cmd_day", ["day", "command"], cmd_day_agg, ["day", "command"])
+        conn.execute(
+            f"INSERT INTO summary_git (hour, repo, branch, dirty, count) "
+            f"SELECT {hour_expr}, coalesce(git_repo, ''), coalesce(git_branch, ''), coalesce(git_dirty, 0), COUNT(*) "
+            f"FROM commands WHERE ts > ? "
+            f"GROUP BY {hour_expr}, coalesce(git_repo, ''), coalesce(git_branch, ''), coalesce(git_dirty, 0) "
+            f"ON CONFLICT(hour, repo, branch, dirty) DO UPDATE SET count=count+excluded.count",
+            (last,),
+        )
+
+        conn.execute(
+            f"INSERT INTO summary_dur (hour, bucket, count) "
+            f"SELECT {hour_expr}, MIN(CAST(coalesce(duration_ms, 0) / {_DUR_BUCKET_MS} AS INTEGER), {_DUR_MAX_BUCKET}), COUNT(*) "
+            f"FROM commands WHERE ts > ? AND duration_ms IS NOT NULL AND duration_ms >= 0 "
+            f"GROUP BY {hour_expr}, MIN(CAST(coalesce(duration_ms, 0) / {_DUR_BUCKET_MS} AS INTEGER), {_DUR_MAX_BUCKET}) "
+            f"ON CONFLICT(hour, bucket) DO UPDATE SET count=count+excluded.count",
+            (last,),
+        )
+
+        conn.execute(
+            f"INSERT INTO summary_cmd_day (day, command, count) "
+            f"SELECT strftime('%Y-%m-%d', ts, 'unixepoch'), command, COUNT(*) "
+            f"FROM commands WHERE ts > ? AND command != '' "
+            f"GROUP BY strftime('%Y-%m-%d', ts, 'unixepoch'), command "
+            f"ON CONFLICT(day, command) DO UPDATE SET count=count+excluded.count",
+            (last,),
+        )
 
         cutoff = (datetime.now(timezone.utc) - timedelta(days=_CMD_RETAIN_DAYS)).strftime("%Y-%m-%d")
         conn.execute("DELETE FROM summary_cmd_day WHERE day < ?", (cutoff,))
 
+        # Distinct hosts / sessions (idempotent upsert)
+        conn.execute(
+            "INSERT OR IGNORE INTO summary_hosts (host) "
+            "SELECT DISTINCT host FROM commands WHERE ts > ? AND host IS NOT NULL AND host != ''",
+            (last,),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO summary_sessions (session_id) "
+            "SELECT DISTINCT session_id FROM commands WHERE ts > ? AND session_id IS NOT NULL AND session_id != ''",
+            (last,),
+        )
+
         _set_last(conn, max_ts)
-        return len(ts_agg)
+
+        # Cache overview aggregates in summary_meta so the dashboard never
+        # scans the raw commands table for stat cards.
+        total_row = conn.execute(
+            "SELECT COALESCE(SUM(count),0) FROM summary_ts"
+        ).fetchone()[0]
+        with_exit_row = conn.execute(
+            "SELECT COALESCE(SUM(count),0) FROM summary_exit WHERE exit_code >= -1"
+        ).fetchone()[0]
+        non_zero_row = conn.execute(
+            "SELECT COALESCE(SUM(count),0) FROM summary_exit WHERE exit_code > 0"
+        ).fetchone()[0]
+        entropy_row = conn.execute(
+            "SELECT COALESCE(SUM(count),0) FROM summary_ent WHERE entropy = 1"
+        ).fetchone()[0]
+        hosts_row = conn.execute("SELECT COUNT(*) FROM summary_hosts").fetchone()[0]
+        sessions_row = conn.execute("SELECT COUNT(*) FROM summary_sessions").fetchone()[0]
+        first_ts_row = conn.execute("SELECT MIN(hour) * 3600 FROM summary_ts").fetchone()[0]
+        last_ts_row = max_ts
+
+        conn.execute(
+            "INSERT OR REPLACE INTO summary_meta (key, value) VALUES ('overview_total', ?)",
+            (str(total_row),),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO summary_meta (key, value) VALUES ('overview_with_exit', ?)",
+            (str(with_exit_row),),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO summary_meta (key, value) VALUES ('overview_failures', ?)",
+            (str(non_zero_row),),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO summary_meta (key, value) VALUES ('overview_entropy', ?)",
+            (str(entropy_row),),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO summary_meta (key, value) VALUES ('overview_hosts', ?)",
+            (str(hosts_row),),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO summary_meta (key, value) VALUES ('overview_sessions', ?)",
+            (str(sessions_row),),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO summary_meta (key, value) VALUES ('overview_first_ts', ?)",
+            (str(first_ts_row if first_ts_row else 0.0),),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO summary_meta (key, value) VALUES ('overview_last_ts', ?)",
+            (str(last_ts_row),),
+        )
+        # Return total hour-rows in summary_ts as the write count
+        hour_count = conn.execute('SELECT COUNT(*) FROM summary_ts').fetchone()[0]
+        conn.commit()
+        return hour_count
 
 
 # ---------------------------------------------------------------------------
@@ -250,9 +329,21 @@ def _window_hours(since_days: int) -> tuple[int, int]:
 # ---------------------------------------------------------------------------
 
 
+def _meta_int(conn, key: str, default: int = 0) -> int:
+    row = conn.execute("SELECT value FROM summary_meta WHERE key=?", (key,)).fetchone()
+    return int(row[0]) if row else default
+
+
+def _meta_float(conn, key: str, default: float = 0.0) -> float:
+    row = conn.execute("SELECT value FROM summary_meta WHERE key=?", (key,)).fetchone()
+    return float(row[0]) if row else default
+
+
 def summary_overview(conn, since_days: int = 30) -> dict[str, Any]:
     """Global overview (no window on totals, matching analytics.overview)."""
-    total = conn.execute("SELECT COALESCE(SUM(count),0) FROM summary_ts").fetchone()[0]
+    total = _meta_int(conn, "overview_total")
+    if total == 0:
+        total = conn.execute("SELECT COALESCE(SUM(count),0) FROM summary_ts").fetchone()[0]
     by_source = dict(
         conn.execute(
             "SELECT source, SUM(count) FROM summary_src WHERE source!='' "
@@ -265,26 +356,15 @@ def summary_overview(conn, since_days: int = 30) -> dict[str, Any]:
             "GROUP BY shell ORDER BY 2 DESC"
         ).fetchall()
     )
-    failures = conn.execute(
-        "SELECT COALESCE(SUM(count),0) FROM summary_exit WHERE exit_code>0"
-    ).fetchone()[0]
-    with_exit = conn.execute(
-        "SELECT COALESCE(SUM(count),0) FROM summary_exit WHERE exit_code>=-1"
-    ).fetchone()[0]
-    entropy = conn.execute(
-        "SELECT COALESCE(SUM(count),0) FROM summary_ent WHERE entropy=1"
-    ).fetchone()[0]
-    hosts = conn.execute(
-        "SELECT COUNT(DISTINCT host) FROM commands WHERE host IS NOT NULL AND host!=''"
-    ).fetchone()[0]
-    sessions = conn.execute(
-        "SELECT COUNT(DISTINCT session_id) FROM commands "
-        "WHERE session_id IS NOT NULL AND session_id!=''"
-    ).fetchone()[0]
+    failures = _meta_int(conn, "overview_failures")
+    with_exit = _meta_int(conn, "overview_with_exit")
+    entropy = _meta_int(conn, "overview_entropy")
+    hosts = _meta_int(conn, "overview_hosts")
+    sessions = _meta_int(conn, "overview_sessions")
     alerts_open = conn.execute("SELECT COUNT(*) FROM alerts WHERE acked=0").fetchone()[0]
     alerts_total = conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
-    first_ts = conn.execute("SELECT MIN(ts) FROM commands").fetchone()[0]
-    last_ts = conn.execute("SELECT MAX(ts) FROM commands").fetchone()[0]
+    first_ts = _meta_float(conn, "overview_first_ts")
+    last_ts = _meta_float(conn, "overview_last_ts")
     return {
         "total": total,
         "first_ts": first_ts,

@@ -38,7 +38,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 _dashboard_cache = {"ts": 0.0, "days": 0, "data": None}
-_DASH_TTL = 60.0
+_DASH_TTL = 300.0
 from urllib.parse import urlparse, parse_qs
 
 from .db import connect, default_db_path, retain, db_stats, vacuum
