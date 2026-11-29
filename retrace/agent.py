@@ -9,13 +9,17 @@ Design goals:
     dedups against existing rows (see db/remote/collectors).
   - The agent keeps a small state file so it can report health and
     last-cycle timing to the web UI.
+  - Deterministic detections are fed into the PreventiveManager so
+    high-severity threats are blocked at the SELinux MAC layer before
+    they can execute.
 
 Loop per cycle:
   1. ingest: history, flight spool, PS transcripts, win-events, remotes
   2. detect: rule-based, offline, deterministic -> alerts table
-  3. model:  OPT-IN. redacted text -> insights -> alerts table (advisory)
-  4. state:  write cycle summary to state.json for the UI
-  5. sleep:  configurable interval, skip if a cycle overruns
+  3. prevent: route high-severity alerts to SELinux enforcement backend
+  4. model:  OPT-IN. redacted text -> insights -> alerts table (advisory)
+  5. state:  write cycle summary to state.json for the UI
+  6. sleep:  configurable interval, skip if a cycle overruns
 """
 
 from __future__ import annotations
@@ -55,10 +59,10 @@ def _read_state() -> dict:
 
 
 def run_cycle(conn, verbose: bool = True, include_model: bool = True) -> dict:
-    """One full capture+detect+optional-model cycle. Returns summary dict."""
+    """One full capture+detect+prevent+optional-model cycle. Returns summary dict."""
     summary: dict = {
         "ingested": 0, "events": 0, "alerts": 0, "remote": 0, "insights": 0,
-        "errors": [],
+        "preventions": 0, "errors": [],
     }
 
     # --- 1. Shell history ---
@@ -107,6 +111,7 @@ def run_cycle(conn, verbose: bool = True, include_model: bool = True) -> dict:
         summary["errors"].append(f"remote: {exc}")
 
     # --- 6. Deterministic detection (offline, always) ---
+    alerts: list[dict] = []
     try:
         from .detectors import detect
         from .webui import insert_alert
@@ -116,6 +121,42 @@ def run_cycle(conn, verbose: bool = True, include_model: bool = True) -> dict:
         summary["alerts"] = len(alerts)
     except Exception as exc:
         summary["errors"].append(f"detect: {exc}")
+
+    # --- 6b. Preventive enforcement (SELinux MAC layer) ---
+    try:
+        from .preventive import (
+            PreventiveManager, SELinuxBackend, DetectionEvent,
+            Verdict, Severity,
+        )
+        selinux = SELinuxBackend()
+        manager = PreventiveManager(
+            backends={"selinux": selinux},
+            severity_map={
+                "critical": ["kill_session", "block_egress", "deny"],
+                "high": ["quarantine", "deny"],
+                "medium": ["deny"],
+                "low": [],
+                "info": [],
+            },
+        )
+        prevention_results = []
+        for a in alerts:
+            event = DetectionEvent(
+                command=(a.get("samples") or [""])[0],
+                verdict=Verdict.BLOCK if a["severity"] in ("high", "critical") else Verdict.QUARANTINE,
+                severity=Severity(a["severity"]),
+                rule_id=a["rule"],
+                confidence=1.0,
+                timestamp=str(a.get("last_ts", "")),
+            )
+            prevention_results.extend(manager.enforce(event))
+        summary["preventions"] = len(prevention_results)
+        summary["prevention_results"] = [
+            {"action": r.action, "success": r.success, "backend": r.backend, "detail": r.detail}
+            for r in prevention_results
+        ]
+    except Exception as exc:
+        summary["errors"].append(f"preventive: {exc}")
 
     # --- 7. OPT-IN model analysis (redacted text only) ---
     if include_model:
@@ -163,7 +204,8 @@ def loop(interval_s: int = CYCLE_DEFAULT_S, once: bool = False,
             print(
                 f"[{time.strftime('%H:%M:%S')}] ingested={summary['ingested']} "
                 f"events={summary['events']} remote={summary['remote']} "
-                f"alerts={summary['alerts']} insights={summary['insights']}"
+                f"alerts={summary['alerts']} preventions={summary['preventions']} "
+                f"insights={summary['insights']}"
             )
             if summary["errors"]:
                 for err in summary["errors"]:
