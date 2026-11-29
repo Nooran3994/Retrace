@@ -131,9 +131,15 @@ DEFAULT_CONFIG_PATH = Path("~/.config/retrace/detectors.json").expanduser()
 
 def load_rules(config_path: Path | None = None) -> list[dict[str, Any]]:
     """Merge user rules over built-ins. User can disable (enabled:false)
-    or override any rule by matching name; can also add new rules."""
+    or override any rule by matching name; can also add new rules.
+
+    Built-ins disabled via enabled:false are removed from the active set.
+    Custom (non-builtin) rules disabled via enabled:false are kept listed
+    but marked disabled — they are not silently deleted.
+    """
     rules = {r["name"]: dict(r) for r in BUILTIN_RULES}
     path = config_path or DEFAULT_CONFIG_PATH
+    builtin_names = {r["name"] for r in BUILTIN_RULES}
     if path.exists():
         try:
             user = json.loads(path.read_text(encoding="utf-8"))
@@ -142,7 +148,11 @@ def load_rules(config_path: Path | None = None) -> list[dict[str, Any]]:
                 if not name:
                     continue
                 if item.get("enabled") is False:
-                    rules.pop(name, None)
+                    if name in builtin_names:
+                        rules.pop(name, None)
+                    else:
+                        # Custom rule disabled — keep it listed but disabled
+                        rules[name] = dict(item)
                     continue
                 base = rules.get(name, {})
                 base.update(item)
