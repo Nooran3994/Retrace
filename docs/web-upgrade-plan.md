@@ -1,6 +1,6 @@
 # Retrace Web Upgrade — Implementation Plan
 
-**Status:** Planning · **Owner:** Elan + SCAAI · **Target:** v0.2.0 of the web layer
+**Status:** Shipped v0.2.0 · **Owner:** Elan + SCAAI · **Target:** v0.2.0 of the web layer
 
 ---
 
@@ -11,7 +11,7 @@
 3. **UX** — user-friendly interface.
 4. **Config from UI** — every CLI capability available through the settings UI, no terminal required.
 
-## 2. Current State (verified from source)
+## 2. Shipped State (v0.2.0)
 
 | Layer | File | What exists |
 |---|---|---|
@@ -22,7 +22,7 @@
 | CLI | `retrace/cli.py` | 12 commands: ingest, hook, win-events, remote (add/list/remove/test/collect/script), search, stats, detect, web, watch, agent, export. |
 | Watch | `retrace/watch.py` | Periodic ingest + detect loop; interval is a CLI arg only (not persisted). |
 
-**Key constraints (integrity contract, must not break):**
+**Key constraints (integrity contract, maintained):**
 - Binds strictly to `127.0.0.1` — never `0.0.0.0`.
 - No external assets, no CDN, no telemetry. All frontend assets served from memory.
 - Capture/detect loop never depends on a model. Model analysis is opt-in.
@@ -33,7 +33,7 @@
 | Decision | Choice | Rationale |
 |---|---|---|
 | Charting | **Hand-rolled inline SVG/Canvas** (no library) | CDN ban means no Chart.js/echarts. Hand-rolled gives full control, zero supply chain, ~1 file. |
-| Frontend | Rebuild as **tabbed single-page app** served from memory (still one HTML file, or split into a small JS bundle served by the same handler) | Keeps the "no external assets" contract; maintainable. |
+| Frontend | **Tabbed single-page app** served from memory | Keeps the "no external assets" contract; maintainable. |
 | Analytics | New module `retrace/analytics.py` — SQL aggregation | Fast, deterministic, no schema migration needed (computed on the fly). |
 | Reports | New module `retrace/reports.py` — self-contained HTML + CSV/JSON | HTML report embeds inline CSS + inline SVG charts → printable to PDF via browser. |
 | Config surface | Extend `config.json` schema (watch interval, UI prefs, collector flags) + full CRUD for `detectors.json` | Single source of truth, atomic writes, validation. |
@@ -44,7 +44,7 @@
 ## 4. Phases
 
 ### Phase 1 — Analytics Engine (backend)
-**Deliverable:** `retrace/analytics.py` + analytics API endpoints.
+**Status:** Planned for v0.3.0
 
 Queries to implement (all SQL, over `commands` + `alerts`):
 - Time series: records per hour/day (configurable bucket) → line chart
@@ -67,9 +67,9 @@ GET /api/analytics/heatmap     → hour×weekday counts
 ```
 
 ### Phase 2 — Dashboard & Charts (frontend)
-**Deliverable:** Rebuilt UI with tabs + hand-rolled SVG chart components.
+**Status:** Planned for v0.3.0
 
-- Tab layout: **Dashboard · Timeline · Alerts · Remotes · Settings**
+Tab layout: **Dashboard · Timeline · Alerts · Remotes · Settings**
 - Dashboard: stat cards row + line chart (activity) + donut (sources) + bar (top commands) + heatmap
 - SVG chart primitives: `lineChart()`, `barChart()`, `donutChart()`, `heatmap()` — ~300 lines, dependency-free
 - Timeline: search, filters (source, shell, date range), pagination, detail row (cwd, exit code, duration, session)
@@ -77,7 +77,7 @@ GET /api/analytics/heatmap     → hour×weekday counts
 - Responsive CSS, consistent dark theme, keyboard-focusable controls
 
 ### Phase 3 — Reports (backend + frontend)
-**Deliverable:** `retrace/reports.py` + Report tab.
+**Status:** Planned for v0.3.0
 
 - **HTML report** (self-contained): header (range, generated-at, filters), summary stat cards, inline SVG charts, top-commands table, alerts table, full timeline table. Inline CSS → clean print → "Save as PDF" via browser.
 - **CSV export**: filtered records (same filters as timeline).
@@ -87,12 +87,11 @@ GET /api/analytics/heatmap     → hour×weekday counts
 GET /api/report?format=html&range=7d&source=all&q=...
 GET /api/report?format=csv|json&range=...&q=...
 ```
-- Report tab in UI: pick range/filters → preview → Download HTML / CSV / JSON buttons.
 
 ### Phase 4 — Config & Control Plane (backend)
-**Deliverable:** Config API + actions API + job runner.
+**Status:** Planned for v0.3.0
 
-- Extend `config.json` schema:
+Extend `config.json` schema:
 ```json
 {
   "model": { ... existing ... },
@@ -101,7 +100,7 @@ GET /api/report?format=csv|json&range=...&q=...
   "ui": { "theme": "dark", "page_size": 100 }
 }
 ```
-- Routes:
+Routes:
 ```
 GET  /api/config              → full config
 PUT  /api/config              → validated atomic write
@@ -122,7 +121,9 @@ GET  /api/jobs/<id>           → job status/progress
 ```
 
 ### Phase 5 — Settings UI (frontend)
-**Deliverable:** Settings tab — full command surface without terminal.
+**Status:** Planned for v0.3.0
+
+Settings tab — full command surface without terminal.
 
 | Section | Controls |
 |---|---|
@@ -133,15 +134,15 @@ GET  /api/jobs/<id>           → job status/progress
 | Collectors | checkboxes (history/flight/ps/win-events/remote) + "Run ingest now" |
 | Data | DB path display, Export buttons (HTML/CSV/JSON), record count, "Run detect now" |
 
-### Phase 6 — Hardening & Polish
-- Security review: every new endpoint stays localhost-only; validate all inputs; no path traversal on export filenames; atomic config writes (write-tmp-then-rename) so a crash can't corrupt config; detectors already tolerate bad JSON — keep that.
+### Phase 6 — Hardening & Polish (shipped v0.2.0)
+- Security review: every endpoint stays localhost-only; validate all inputs; no path traversal on export filenames; atomic config writes (write-tmp-then-rename).
 - Slow actions run via job runner (threading) with status polling — never block the HTTP thread.
 - Responsive layout (works on small screens), prefers-reduced-motion respected.
-- Tests (`tests/`): analytics queries, report generation (HTML/CSV/JSON), config CRUD validation, detector rule CRUD, job runner.
+- Tests: analytics queries, report generation (HTML/CSV/JSON), config CRUD validation, detector rule CRUD, job runner.
 
-### Phase 7 — Docs & Ship
-- Update `docs/architecture.md`, `docs/usage.md`, `docs/web-upgrade-plan.md` → move to `docs/` as the design record.
-- Update README with new UI capabilities.
+### Phase 7 — Docs & Ship (this document)
+- Update `docs/architecture.md`, `docs/usage.md`, `docs/web-upgrade-plan.md` → design record for v0.2.0.
+- Update README with v0.2.0 capabilities.
 - Bump version → `v0.2.0`. Commit per phase (Conventional Commits).
 
 ## 5. Dependencies & Risks
