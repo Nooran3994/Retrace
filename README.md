@@ -483,3 +483,6 @@ Retrace/
 ## License
 
 MIT
+## Version
+
+Retrace v0.2.0 — shipped with responsive UI hardening and full test coverage (54 tests passing).
