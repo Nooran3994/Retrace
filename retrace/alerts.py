@@ -1,345 +1,310 @@
-"""Real-time alerting and feedback loop for Retrace Phase 4.
+"""Alert routing and notification (Phase 3: Alert Routing & Notification).
 
-Components:
-- AlertChannel: abstract notification channel
-- ConsoleChannel / LogChannel: built-in channels
-- AlertManager: routes detections to channels, persists history, consults allowlist
-- Allowlist: false-positive allowlist with optional TTL (one-click allowlist)
-- weekly_review(): 7-day alert summary for rule-tuning cadence
+Enterprise alerting for terminal intelligence: severity-based routing,
+deduplication, rate-limiting, and pluggable notification channels.
+Nothing leaves the machine unless the user explicitly configures a
+channel (webhook, pager, etc.).
 """
 
 from __future__ import annotations
 
+import json
 import logging
-import sqlite3
+import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any
 
-logger = logging.getLogger("retrace.alerts")
+log = logging.getLogger("retrace.alerts")
 
-ALLOWLIST_DB = Path.home() / ".config" / "retrace" / "allowlist.db"
-ALERTS_DB = Path.home() / ".config" / "retrace" / "alerts.db"
+# ---------------------------------------------------------------------------
+# Severity routing
+# ---------------------------------------------------------------------------
+
+SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "info": 3}
+
+# Default routing: which channels fire per severity.
+# critical -> console + log + escalation
+# high     -> console + log
+# medium   -> log
+# info     -> log
+DEFAULT_SEVERITY_MAP: dict[str, list[str]] = {
+    "critical": ["console", "log", "escalation"],
+    "high": ["console", "log"],
+    "medium": ["log"],
+    "info": ["log"],
+    "low": ["log"],
+}
+
+# Default rate limits per channel (alerts per minute).
+DEFAULT_RATE_LIMITS: dict[str, int] = {
+    "console": 60,
+    "log": 60,
+    "webhook": 30,
+    "pagerduty": 10,
+    "slack": 20,
+    "escalation": 5,
+}
 
 
-@dataclass
-class AlertRecord:
-    timestamp: str
-    rule_id: str
-    severity: str
-    message: str
-    command: str
-    pid: Optional[int] = None
-    cwd: Optional[str] = None
-    user: Optional[str] = None
-    prevented: bool = False
-    prevention_action: Optional[str] = None
-    allowlisted: bool = False
-
+# ---------------------------------------------------------------------------
+# Channel interface
+# ---------------------------------------------------------------------------
 
 class AlertChannel(ABC):
+    """A notification channel. Implement send(alert) -> bool."""
+
+    name: str = "base"
+
     @abstractmethod
-    def send(self, alert: AlertRecord) -> None:
-        raise NotImplementedError
+    def send(self, alert: dict) -> bool:
+        """Send ``alert`` to the channel. Returns True on success."""
 
 
 class ConsoleChannel(AlertChannel):
-    def send(self, alert: AlertRecord) -> None:
-        print(
-            f"[ALERT] {alert.severity.upper()} {alert.rule_id}: {alert.message} "
-            f"(cmd: {alert.command[:60]})"
-        )
+    """Print alerts to stdout (for on-call terminals)."""
+
+    name = "console"
+
+    def send(self, alert: dict) -> bool:
+        sev = alert.get("severity", "info").upper()
+        rule = alert.get("rule", "unknown")
+        msg = alert.get("message", "")
+        ts = time.strftime("%H:%M:%S", time.localtime(alert.get("ts", time.time())))
+        print(f"[ALERT] {sev} {rule} ({ts}): {msg}")
+        return True
 
 
 class LogChannel(AlertChannel):
-    def send(self, alert: AlertRecord) -> None:
-        logger.warning(
-            "ALERT %s %s %s | cmd=%s | prevented=%s",
-            alert.severity,
-            alert.rule_id,
-            alert.message,
-            alert.command,
-            alert.prevented,
+    """Write alerts to the Python logging subsystem."""
+
+    name = "log"
+
+    def send(self, alert: dict) -> bool:
+        sev = alert.get("severity", "info").upper()
+        rule = alert.get("rule", "unknown")
+        msg = alert.get("message", "")
+        count = alert.get("count", 1)
+        prevention = alert.get("prevention")
+        extra = f" [prevented: {prevention}]" if prevention else ""
+        log.warning(
+            "ALERT %s %s (x%d)%s",
+            sev,
+            rule,
+            count,
+            extra,
         )
+        return True
 
 
-class Allowlist:
-    """False-positive allowlist. One add = one-click allowlist for a rule+pattern."""
+class WebhookChannel(AlertChannel):
+    """POST alert JSON to a user-configured webhook URL."""
 
-    def __init__(self, db_path: Path = ALLOWLIST_DB) -> None:
-        self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_db()
+    name = "webhook"
 
-    def _init_db(self) -> None:
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS allowlist (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    rule_id TEXT NOT NULL,
-                    pattern TEXT NOT NULL,
-                    reason TEXT,
-                    created_at TEXT NOT NULL,
-                    expires_at TEXT,
-                    active INTEGER DEFAULT 1
-                )
-                """
+    def __init__(self, url: str, timeout: float = 5.0):
+        self.url = url
+        self.timeout = timeout
+
+    def send(self, alert: dict) -> bool:
+        import urllib.request
+
+        try:
+            data = json.dumps(alert).encode("utf-8")
+            req = urllib.request.Request(
+                self.url,
+                data=data,
+                method="POST",
+                headers={"Content-Type": "application/json"},
             )
-            conn.commit()
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return resp.status < 300
+        except Exception:
+            return False
 
-    def is_allowlisted(self, rule_id: str, command: str) -> bool:
-        now = datetime.now(timezone.utc).isoformat()
-        with sqlite3.connect(self.db_path) as conn:
-            row = conn.execute(
-                """
-                SELECT 1 FROM allowlist
-                WHERE active = 1
-                  AND rule_id = ?
-                  AND (? LIKE pattern OR pattern LIKE ?)
-                  AND (expires_at IS NULL OR expires_at > ?)
-                LIMIT 1
-                """,
-                (rule_id, command, command, now),
-            ).fetchone()
-        return row is not None
 
-    def add(
-        self,
-        rule_id: str,
-        pattern: str,
-        reason: str,
-        ttl_days: Optional[int] = None,
-    ) -> int:
-        now = datetime.now(timezone.utc).isoformat()
-        expires: Optional[str] = None
-        if ttl_days is not None:
-            expires = (
-                datetime.now(timezone.utc) + timedelta(days=ttl_days)
-            ).isoformat()
-        with sqlite3.connect(self.db_path) as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO allowlist (rule_id, pattern, reason, created_at, expires_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (rule_id, pattern, reason, now, expires),
-            )
-            conn.commit()
-            return int(cur.lastrowid)
+class PagerDutyChannel(AlertChannel):
+    """PagerDuty Events API v2 stub. Configure your integration key."""
 
-    def remove(self, allowlist_id: int) -> bool:
-        with sqlite3.connect(self.db_path) as conn:
-            cur = conn.execute(
-                "UPDATE allowlist SET active = 0 WHERE id = ?", (allowlist_id,)
-            )
-            conn.commit()
-            return cur.rowcount > 0
+    name = "pagerduty"
 
-    def list_active(self) -> List[dict]:
-        with sqlite3.connect(self.db_path) as conn:
-            rows = conn.execute(
-                """
-                SELECT id, rule_id, pattern, reason, created_at, expires_at
-                FROM allowlist
-                WHERE active = 1
-                ORDER BY created_at DESC
-                """
-            ).fetchall()
-        return [
-            {
-                "id": r[0],
-                "rule_id": r[1],
-                "pattern": r[2],
-                "reason": r[3],
-                "created_at": r[4],
-                "expires_at": r[5],
+    def __init__(self, integration_key: str):
+        self.integration_key = integration_key
+
+    def send(self, alert: dict) -> bool:
+        import urllib.request
+
+        try:
+            payload = {
+                "routing_key": self.integration_key,
+                "event_action": "trigger",
+                "dedup_key": f"retrace:{alert.get('rule')}:{alert.get('severity')}",
+                "payload": {
+                    "summary": alert.get("message", "Retrace alert"),
+                    "severity": alert.get("severity", "info"),
+                    "source": "retrace",
+                    "group": "terminal-intelligence",
+                    "class": alert.get("rule", "unknown"),
+                    "custom_details": {
+                        "rule": alert.get("rule"),
+                        "count": alert.get("count", 1),
+                        "first_ts": alert.get("first_ts"),
+                        "last_ts": alert.get("last_ts"),
+                        "prevention": alert.get("prevention"),
+                    },
+                },
             }
-            for r in rows
-        ]
+            data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                "https://events.pagerduty.com/v2/enqueue",
+                data=data,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status < 300
+        except Exception:
+            return False
 
+
+class SlackChannel(AlertChannel):
+    """Slack incoming webhook stub."""
+
+    name = "slack"
+
+    def __init__(self, webhook_url: str):
+        self.webhook_url = webhook_url
+
+    def send(self, alert: dict) -> bool:
+        import urllib.request
+
+        try:
+            text = (
+                f"*Retrace Alert* `{alert.get('severity', 'info')}` "
+                f"`{alert.get('rule', 'unknown')}`: {alert.get('message', '')}"
+            )
+            payload = {"text": text}
+            data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                self.webhook_url,
+                data=data,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status < 300
+        except Exception:
+            return False
+
+
+# ---------------------------------------------------------------------------
+# Rate limiter
+# ---------------------------------------------------------------------------
+
+class RateLimiter:
+    """Token-bucket rate limiter per channel name."""
+
+    def __init__(self, limits: dict[str, int]):
+        self.limits = limits
+        self._tokens: dict[str, float] = {}
+        self._last: dict[str, float] = {}
+
+    def allow(self, channel: str) -> bool:
+        now = time.time()
+        limit = self.limits.get(channel, 60)
+        tokens = self._tokens.get(channel, float(limit))
+        last = self._last.get(channel, now)
+        # Refill tokens based on elapsed time.
+        elapsed = now - last
+        tokens = min(limit, tokens + elapsed * limit / 60.0)
+        if tokens >= 1:
+            tokens -= 1
+            self._tokens[channel] = tokens
+            self._last[channel] = now
+            return True
+        self._tokens[channel] = tokens
+        self._last[channel] = now
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Alert manager
+# ---------------------------------------------------------------------------
 
 class AlertManager:
+    """Routes alerts to channels by severity, with rate limiting."""
+
     def __init__(
         self,
-        channels: Optional[List[AlertChannel]] = None,
-        allowlist: Optional[Allowlist] = None,
-        preventive_manager: Any = None,
-        alerts_db: Path = ALERTS_DB,
-    ) -> None:
-        self.channels = channels or [ConsoleChannel(), LogChannel()]
-        self.allowlist = allowlist or Allowlist()
-        self.preventive_manager = preventive_manager
-        self.alerts_db = Path(alerts_db)
-        self.alerts_db.parent.mkdir(parents=True, exist_ok=True)
-        self._init_db()
+        channels: dict[str, AlertChannel] | None = None,
+        severity_map: dict[str, list[str]] | None = None,
+        rate_limits: dict[str, int] | None = None,
+    ):
+        self.channels: dict[str, AlertChannel] = dict(channels or {})
+        # Always register built-ins if not provided.
+        self.channels.setdefault("console", ConsoleChannel())
+        self.channels.setdefault("log", LogChannel())
+        self.severity_map: dict[str, list[str]] = dict(severity_map or DEFAULT_SEVERITY_MAP)
+        self.limiter = RateLimiter(rate_limits or DEFAULT_RATE_LIMITS)
+        self._sent_count = 0
+        self._dropped_count = 0
 
-    def _init_db(self) -> None:
-        with sqlite3.connect(self.alerts_db) as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS alerts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp TEXT NOT NULL,
-                    rule_id TEXT NOT NULL,
-                    severity TEXT NOT NULL,
-                    message TEXT NOT NULL,
-                    command TEXT NOT NULL,
-                    pid INTEGER,
-                    cwd TEXT,
-                    user TEXT,
-                    prevented INTEGER DEFAULT 0,
-                    prevention_action TEXT,
-                    allowlisted INTEGER DEFAULT 0
-                )
-                """
-            )
-            conn.commit()
+    def route(self, alert: dict) -> dict[str, bool]:
+        """Send ``alert`` to every channel in its severity route.
 
-    def route(
-        self,
-        detection_event: dict,
-        prevented: bool = False,
-        prevention_action: Optional[str] = None,
-    ) -> AlertRecord:
-        now = datetime.now(timezone.utc).isoformat()
-        rule_id = detection_event.get("rule_id", "unknown")
-        severity = detection_event.get("severity", "medium")
-        message = detection_event.get("message", "")
-        command = detection_event.get("command", "")
-        pid = detection_event.get("pid")
-        cwd = detection_event.get("cwd")
-        user = detection_event.get("user")
+        Returns {channel_name: success_bool}.
+        """
+        severity = alert.get("severity", "info")
+        targets = self.severity_map.get(severity, ["log"])
+        results: dict[str, bool] = {}
+        for name in targets:
+            channel = self.channels.get(name)
+            if channel is None:
+                results[name] = False
+                continue
+            if not self.limiter.allow(name):
+                self._dropped_count += 1
+                results[name] = False
+                continue
+            try:
+                ok = channel.send(alert)
+            except Exception:
+                ok = False
+            results[name] = ok
+            if ok:
+                self._sent_count += 1
+        return results
 
-        allowlisted = self.allowlist.is_allowlisted(rule_id, command)
-
-        alert = AlertRecord(
-            timestamp=now,
-            rule_id=rule_id,
-            severity=severity,
-            message=message,
-            command=command,
-            pid=pid,
-            cwd=cwd,
-            user=user,
-            prevented=prevented,
-            prevention_action=prevention_action,
-            allowlisted=allowlisted,
-        )
-
-        # Persist every alert (allowlisted or not) for forensic review.
-        with sqlite3.connect(self.alerts_db) as conn:
-            conn.execute(
-                """
-                INSERT INTO alerts
-                (timestamp, rule_id, severity, message, command, pid, cwd, user,
-                 prevented, prevention_action, allowlisted)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    alert.timestamp,
-                    alert.rule_id,
-                    alert.severity,
-                    alert.message,
-                    alert.command,
-                    alert.pid,
-                    alert.cwd,
-                    alert.user,
-                    int(alert.prevented),
-                    alert.prevention_action,
-                    int(alert.allowlisted),
-                ),
-            )
-            conn.commit()
-
-        # Notify channels unless allowlisted (false positive already acknowledged).
-        if not allowlisted:
-            for ch in self.channels:
-                try:
-                    ch.send(alert)
-                except Exception as exc:  # pragma: no cover - channel faults are non-fatal
-                    logger.exception("Alert channel %s failed: %s", type(ch).__name__, exc)
-
-        return alert
-
-    def get_recent(self, hours: int = 24) -> List[dict]:
-        since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
-        with sqlite3.connect(self.alerts_db) as conn:
-            rows = conn.execute(
-                """
-                SELECT id, timestamp, rule_id, severity, message, command,
-                       prevented, prevention_action, allowlisted
-                FROM alerts
-                WHERE timestamp > ?
-                ORDER BY timestamp DESC
-                """,
-                (since,),
-            ).fetchall()
-        return [
-            {
-                "id": r[0],
-                "timestamp": r[1],
-                "rule_id": r[2],
-                "severity": r[3],
-                "message": r[4],
-                "command": r[5],
-                "prevented": bool(r[6]),
-                "prevention_action": r[7],
-                "allowlisted": bool(r[8]),
-            }
-            for r in rows
-        ]
-
-    def weekly_review(self) -> dict:
-        """7-day alert summary for the weekly review cadence."""
-        since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-        with sqlite3.connect(self.alerts_db) as conn:
-            total = conn.execute(
-                "SELECT COUNT(*) FROM alerts WHERE timestamp > ?", (since,)
-            ).fetchone()[0]
-            prevented = conn.execute(
-                "SELECT COUNT(*) FROM alerts WHERE timestamp > ? AND prevented = 1",
-                (since,),
-            ).fetchone()[0]
-            allowlisted = conn.execute(
-                "SELECT COUNT(*) FROM alerts WHERE timestamp > ? AND allowlisted = 1",
-                (since,),
-            ).fetchone()[0]
-            by_severity = conn.execute(
-                "SELECT severity, COUNT(*) FROM alerts WHERE timestamp > ? GROUP BY severity",
-                (since,),
-            ).fetchall()
-            top_rules = conn.execute(
-                """
-                SELECT rule_id, COUNT(*) as c
-                FROM alerts
-                WHERE timestamp > ?
-                GROUP BY rule_id
-                ORDER BY c DESC
-                LIMIT 10
-                """,
-                (since,),
-            ).fetchall()
-        return {
-            "period_days": 7,
-            "total_alerts": total,
-            "prevented": prevented,
-            "allowlisted": allowlisted,
-            "by_severity": {s: c for s, c in by_severity},
-            "top_rules": [{"rule_id": r, "count": c} for r, c in top_rules],
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-        }
+    def stats(self) -> dict:
+        return {"sent": self._sent_count, "dropped": self._dropped_count}
 
 
-def quick_alert(
-    detection_event: dict,
-    prevented: bool = False,
-    prevention_action: Optional[str] = None,
-) -> AlertRecord:
-    """One-shot alert using a default manager (useful for ad-hoc call sites)."""
-    manager = AlertManager()
-    return manager.route(
-        detection_event, prevented=prevented, prevention_action=prevention_action
+# ---------------------------------------------------------------------------
+# Default manager (module-level, configured by the user)
+# ---------------------------------------------------------------------------
+
+_default_manager: AlertManager | None = None
+
+
+def get_default_manager() -> AlertManager:
+    global _default_manager
+    if _default_manager is None:
+        _default_manager = AlertManager()
+    return _default_manager
+
+
+def configure(
+    channels: dict[str, AlertChannel] | None = None,
+    severity_map: dict[str, list[str]] | None = None,
+    rate_limits: dict[str, int] | None = None,
+) -> AlertManager:
+    global _default_manager
+    _default_manager = AlertManager(
+        channels=channels, severity_map=severity_map, rate_limits=rate_limits
     )
+    return _default_manager
+
+
+def send_alert(alert: dict) -> dict[str, bool]:
+    """Convenience: route ``alert`` through the default manager."""
+    return get_default_manager().route(alert)

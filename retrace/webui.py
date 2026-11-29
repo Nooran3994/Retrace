@@ -1316,7 +1316,15 @@ def run_detect(conn) -> list[dict]:
             samples=a.get('samples', []),
             prevention=a.get('prevention'),
         )
-        inserted.append({**a, "id": rid})
+        a["id"] = rid
+        inserted.append(a)
+        # Route through alert manager (console + log by default; user-configurable)
+        try:
+            from .alerts import send_alert
+            send_alert(a)
+        except Exception:
+            # Alert routing is best-effort; never break detection because of it.
+            pass
     return inserted
 
 
