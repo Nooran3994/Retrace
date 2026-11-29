@@ -108,6 +108,32 @@ PAGE = """<!doctype html>
   .empty { color: var(--muted); padding: 16px; text-align: center; }
   .toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
   footer { margin-top: 24px; color: var(--muted); font-size: 11px; }
+
+  /* Mobile / responsive breakpoints */
+  @media (max-width: 640px) {
+    body { padding: 12px 16px; font-size: 13px; }
+    .stats { flex-direction: column; gap: 10px; }
+    .stat { flex: 1 1 100%; min-width: auto; }
+    .grid { grid-template-columns: 1fr; gap: 10px; }
+    .tab { flex: 1 1 auto; text-align: center; padding: 6px 8px; font-size: 12px; }
+    input[type=search] { width: 100%; max-width: 220px; }
+    table { overflow-x: auto; }
+    table, thead, tbody, th, td, tr { display: block; }
+    thead tr { position: absolute; top: -9999px; left: -9999px; }
+    tr { margin-bottom: 10px; border: 1px solid var(--border); border-radius: 6px; }
+    td { border: none; border-bottom: 1px solid #1a1f2b; position: relative; padding-left: 50%; }
+    td::before { content: attr(data-label); position: absolute; left: 6px; width: 45%; padding-right: 10px; white-space: nowrap; font-weight: 600; color: var(--muted); font-size: 11px; text-transform: uppercase; }
+    .toolbar { flex-direction: column; align-items: stretch; gap: 6px; }
+    .toolbar > * { width: 100%; }
+    .card.wide { grid-column: 1 / -1; }
+    .chips { gap: 4px; }
+    .chip { font-size: 10px; padding: 2px 6px; }
+  }
+
+  @media (max-width: 1024px) {
+    .grid { grid-template-columns: repeat(2, 1fr); gap: 12px; }
+    .stat { flex: 1 1 48%; min-width: 120px; }
+  }
 </style>
 </head>
 <body>
