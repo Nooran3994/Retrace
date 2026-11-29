@@ -7,4 +7,4 @@ sessions, redacts secrets at capture time, stores locally in SQLite,
 and never makes network calls unless explicitly exported by the user.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

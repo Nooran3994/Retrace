@@ -18,7 +18,14 @@ Routes:
   GET  /api/analytics/dashboard   → everything the dashboard charts need
   GET  /api/records               → recent records (?limit=, ?q=)
   GET  /api/alerts                → persisted alerts (?since=minutes)
+  GET  /api/config                → current settings config
+  PUT  /api/config                → update settings config
+  GET  /api/detectors             → detector rules
+  PUT  /api/detectors             → update a detector rule
   GET  /api/remotes               → registered remote hosts
+  POST /api/remotes               → add a remote host
+  DELETE /api/remotes             → remove a remote host (body: {name})
+  DELETE /api/remotes/<name>      → remove a remote host by name
   GET  /api/detect                → run detectors now, persist, return alerts
   POST /api/alerts/ack            → acknowledge alert {id}
   GET  /api/report                → report export (?format=html|csv|json&days=)
@@ -101,6 +108,32 @@ PAGE = """<!doctype html>
   .empty { color: var(--muted); padding: 16px; text-align: center; }
   .toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
   footer { margin-top: 24px; color: var(--muted); font-size: 11px; }
+
+  /* Mobile / responsive breakpoints */
+  @media (max-width: 640px) {
+    body { padding: 12px 16px; font-size: 13px; }
+    .stats { flex-direction: column; gap: 10px; }
+    .stat { flex: 1 1 100%; min-width: auto; }
+    .grid { grid-template-columns: 1fr; gap: 10px; }
+    .tab { flex: 1 1 auto; text-align: center; padding: 6px 8px; font-size: 12px; }
+    input[type=search] { width: 100%; max-width: 220px; }
+    table { overflow-x: auto; }
+    table, thead, tbody, th, td, tr { display: block; }
+    thead tr { position: absolute; top: -9999px; left: -9999px; }
+    tr { margin-bottom: 10px; border: 1px solid var(--border); border-radius: 6px; }
+    td { border: none; border-bottom: 1px solid #1a1f2b; position: relative; padding-left: 50%; }
+    td::before { content: attr(data-label); position: absolute; left: 6px; width: 45%; padding-right: 10px; white-space: nowrap; font-weight: 600; color: var(--muted); font-size: 11px; text-transform: uppercase; }
+    .toolbar { flex-direction: column; align-items: stretch; gap: 6px; }
+    .toolbar > * { width: 100%; }
+    .card.wide { grid-column: 1 / -1; }
+    .chips { gap: 4px; }
+    .chip { font-size: 10px; padding: 2px 6px; }
+  }
+
+  @media (max-width: 1024px) {
+    .grid { grid-template-columns: repeat(2, 1fr); gap: 12px; }
+    .stat { flex: 1 1 48%; min-width: 120px; }
+  }
 </style>
 </head>
 <body>
@@ -220,13 +253,13 @@ PAGE = """<!doctype html>
       <option value="json">JSON (full payload)</option>
     </select>
     <button onclick="downloadReport()">⬇ Download report</button>
+    <button onclick="previewReport()">Preview in new tab</button>
     <span class="muted" id="report-msg"></span>
   </div>
+  <div id="report-stats" class="stats" style="margin-bottom:14px"></div>
   <div class="card">
-    <h2>Report preview <span class="hint">opens in a new tab — Ctrl+P to save as PDF</span></h2>
-    <div class="toolbar">
-      <button onclick="previewReport()">Preview in new tab</button>
-    </div>
+    <h2>Report preview <span class="hint">live data — opens in new tab for print/PDF</span></h2>
+    <div id="report-preview" style="max-height:520px;overflow:auto;margin-top:10px"></div>
     <p class="muted" style="margin-top:8px;font-size:12px">The HTML report is fully self-contained (inline CSS + inline SVG) — it renders offline and prints cleanly to PDF. CSV gives the raw filtered records; JSON gives the complete analytics payload for scripting.</p>
   </div>
 </div>
@@ -624,10 +657,39 @@ async function doVacuum(){
 async function loadReports(){
   try {
     const days = parseInt($("report-days").value, 10);
-    const fmt = $("report-format").value;
+    $("report-stats").innerHTML = '<div class="empty">Loading…</div>';
+    $("report-preview").innerHTML = "";
     $("report-msg").textContent = "";
+    const d = await j("/api/report?format=json&days=" + days);
+    const o = d.overview || {};
+    const cards = [
+      ["records", o.total || 0, "last " + days + " days"],
+      ["hosts", o.hosts || 0, "distinct hosts"],
+      ["sessions", o.sessions || 0, "sessions"],
+      ["alerts", o.alerts_open || 0, "open alerts"],
+      ["failures", o.failures || 0, "failed commands"],
+      ["sources", Object.keys(o.by_source || {}).length, "sources"]
+    ];
+    $("report-stats").innerHTML = cards.map(c =>
+      '<div class="stat"><div class="n">' + c[1] + '</div><div class="l">' + c[0] + '</div>' +
+      '<div class="sub">' + c[2] + '</div></div>'
+    ).join("");
+    const top = d.top_commands || [];
+    if (top.length){
+      $("report-preview").innerHTML =
+        '<h2 style="font-size:12px;margin:14px 0 6px">Top commands</h2>' +
+        '<table><thead><tr><th>#</th><th>Command</th><th class="num">Count</th></tr></thead><tbody>' +
+        top.map((t,i) => "<tr><td>" + (i+1) + "</td><td class='cmd'>" + esc(t.command) + "</td><td class='num'>" + t.count + "</td></tr>").join("") +
+        "</tbody></table>";
+    } else {
+      $("report-preview").innerHTML = '<div class="empty">No commands in range.</div>';
+    }
     bump("reports");
-  } catch (e) { $("report-msg").textContent = "error: " + e.message; }
+  } catch (e) {
+    $("report-stats").innerHTML = '<div class="empty">Error loading report.</div>';
+    $("report-preview").innerHTML = "";
+    $("report-msg").textContent = "error: " + e.message;
+  }
 }
 
 function reportUrl(){
@@ -736,7 +798,7 @@ async function testDetector(){
 }
 async function toggleDetector(name){
   try {
-    await j("/api/settings/detectors/update", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: name, patch: {enabled: false}})});
+    await j("/api/settings/detectors/update", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: name, patch: {enabled: false}})} );
     loadSettings();
   } catch (e) { $("settings-msg").textContent = "error: " + e.message; }
 }
@@ -836,7 +898,7 @@ switchTab("dashboard");
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "RetraceUI/0.2"
+    server_version = "RetraceUI/0.2.0"
 
     def log_message(self, fmt, *args):  # keep stdout clean
         pass
@@ -884,6 +946,12 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/alerts":
                 since_min = int(qs.get("since", ["1440"])[0])
                 self._json(alerts_for_api(conn, since_minutes=since_min))
+            elif path == "/api/config":
+                from . import settings
+                self._json(settings.get_config())
+            elif path == "/api/detectors":
+                from . import settings
+                self._json(settings.get_detectors())
             elif path == "/api/remotes":
                 self._json(remotes_for_api(conn))
             elif path == "/api/detect":
@@ -940,6 +1008,12 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(length) or b"{}")
                 ack_alert(conn, body.get("id"))
                 self._json({"ok": True})
+            elif parsed.path == "/api/remotes":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                from . import settings
+                self._json(settings.add_remote(body.get("name", ""), body.get("host", ""),
+                                              body.get("user", ""), int(body.get("port", 22) or 22)))
             elif parsed.path.startswith("/api/maintenance/retain"):
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length) or b"{}")
@@ -1018,6 +1092,47 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "not found"}, 404)
         except Exception as exc:
             import traceback as _tb; _tb.print_exc()
+            self._json({"error": type(exc).__name__}, 500)
+        finally:
+            conn.close()
+
+    def do_PUT(self):
+        parsed = urlparse(self.path)
+        conn = connect()
+        try:
+            if parsed.path == "/api/config":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                from . import settings
+                self._json(settings.update_config(body.get("patch", body)))
+            elif parsed.path == "/api/detectors":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                from . import settings
+                self._json(settings.update_detector(body.get("name", ""), body.get("patch", {})))
+            else:
+                self._json({"error": "not found"}, 404)
+        except Exception as exc:
+            self._json({"error": type(exc).__name__}, 500)
+        finally:
+            conn.close()
+
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        conn = connect()
+        try:
+            if parsed.path == "/api/remotes":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                from . import settings
+                self._json(settings.remove_remote(body.get("name", "")))
+            elif parsed.path.startswith("/api/remotes/"):
+                name = parsed.path.rsplit("/", 1)[-1]
+                from . import settings
+                self._json(settings.remove_remote(name))
+            else:
+                self._json({"error": "not found"}, 404)
+        except Exception as exc:
             self._json({"error": type(exc).__name__}, 500)
         finally:
             conn.close()
