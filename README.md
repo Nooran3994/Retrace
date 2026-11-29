@@ -486,3 +486,45 @@ MIT
 ## Version
 
 Retrace v0.2.0 — shipped with responsive UI hardening and full test coverage (54 tests passing).
+---
+
+## What's New in v0.2.0
+
+### Prevention (detective + preventive)
+Retrace now blocks threats at execution time, not just after the fact:
+
+| Severity | Preventive action |
+|----------|-------------------|
+| Critical | Kill session → block network egress → deny execution |
+| High | Quarantine process → deny execution |
+| Medium | Deny execution |
+
+Enforcement uses **SELinux MAC** (`chcon` to `etc_t`, non-executable type) via `retrace/preventive.py`. On hosts without SELinux, Retrace degrades gracefully to detective-only mode — no commands are blocked, but alerts still fire.
+
+Prevention results appear in the web UI alerts table (new **prevention** column) and in every report export (HTML/CSV/JSON).
+
+### Reports
+One-click export from the web UI:
+- **HTML** — self-contained, printable report with inline charts, stat cards, top commands, alerts, and prevention outcomes
+- **CSV** — filtered records
+- **JSON** — full structured payload for machine analysis
+
+Routes: `GET /api/report?format=html|csv|json&range=7d`
+
+### Config from UI (no terminal required)
+Every CLI command is now triggerable from the web UI:
+- Model provider (Ollama / OpenAI-compatible, opt-in)
+- Detector rules (enable/disable, edit regex, severity, threshold)
+- Remotes (add / test / collect / remove)
+- Watch daemon (interval, start / stop / run once)
+- Collectors (history / flight / ps / win-events / remote toggles)
+- Data export (HTML / CSV / JSON)
+
+### Analytics dashboard
+Tabbed single-page app (Dashboard · Timeline · Alerts · Remotes · Settings) with hand-rolled SVG charts: line (activity over time), donut (sources/shells), bar (top commands), heatmap (hour × weekday).
+
+### Integrity contract maintained
+- Web UI binds strictly to `127.0.0.1` — never `0.0.0.0`
+- No external assets, no CDN, no telemetry
+- Capture/detect/prevent loop never depends on a model
+- Only redacted text is ever sent to a model (opt-in)

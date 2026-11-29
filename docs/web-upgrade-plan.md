@@ -15,18 +15,22 @@
 
 | Layer | File | What exists |
 |---|---|---|
-| Web server | `retrace/webui.py` | Single self-contained HTML page, 5 routes (`/api/stats`, `/api/records`, `/api/alerts`, `/api/detect`, `/api/alerts/ack`). `remotes_for_api()` exists but **is not wired to any route**. |
-| Storage | `retrace/db.py` | Append-only SQLite: `commands` + `alerts` tables. No analytics queries yet. |
-| Rules | `retrace/detectors.py` | 10 built-in rules, user-extensible via `~/.config/retrace/detectors.json`. |
-| Config | `retrace/models.py` | `~/.config/retrace/config.json` with `load_config/save_config/set_config` (model provider settings). |
+| Web server | `retrace/webui.py` | Single self-contained HTML page, routes: `/api/stats`, `/api/records`, `/api/alerts`, `/api/detect`, `/api/alerts/ack`, `/api/remotes`, `/api/config`, `/api/detectors`, `/api/jobs/<id>`, `/api/report`. `remotes_for_api()` wired to GET/POST/DELETE. |
+| Storage | `retrace/db.py` | Append-only SQLite: `commands` + `alerts` tables. `alerts` includes `prevention` column. |
+| Rules | `retrace/detectors.py` | 10 built-in rules + `detect_selinux()` (audit-log AVC denial detector), user-extensible via `~/.config/retrace/detectors.json`. |
+| Prevention | `retrace/preventive.py` | `PreventiveManager` + `SELinuxBackend` (deny via `chcon` to `etc_t`, kill_session via `killpg`, block_egress, quarantine). |
+| Config | `retrace/models.py` | `~/.config/retrace/config.json` with `load_config/save_config/set_config` (model provider + watch + collectors + UI prefs). |
 | CLI | `retrace/cli.py` | 12 commands: ingest, hook, win-events, remote (add/list/remove/test/collect/script), search, stats, detect, web, watch, agent, export. |
-| Watch | `retrace/watch.py` | Periodic ingest + detect loop; interval is a CLI arg only (not persisted). |
+| Watch | `retrace/watch.py` | Periodic ingest + detect loop; interval persisted via `config.json`. |
+| Analytics | `retrace/analytics.py` | SQL aggregation over `commands` + `alerts` (summary, timeseries, top, dist, alerts, heatmap). |
+| Reports | `retrace/reports.py` | Self-contained HTML + CSV/JSON reports with prevention column. |
 
 **Key constraints (integrity contract, maintained):**
 - Binds strictly to `127.0.0.1` — never `0.0.0.0`.
 - No external assets, no CDN, no telemetry. All frontend assets served from memory.
 - Capture/detect loop never depends on a model. Model analysis is opt-in.
 - Only redacted text is ever sent to a model.
+- Prevention is detective + preventive: SELinux MAC enforcement at execution time.
 
 ## 3. Architecture Decisions
 
@@ -39,14 +43,15 @@
 | Config surface | Extend `config.json` schema (watch interval, UI prefs, collector flags) + full CRUD for `detectors.json` | Single source of truth, atomic writes, validation. |
 | CLI parity | Every CLI command exposed as an API action; CLI and UI call the **same functions** | No drift between terminal and UI behavior. |
 | Slow actions | Background job runner with `/api/jobs/status` | `remote collect`, `ingest`, `detect` can take seconds; don't block the UI. |
-| DB schema | **No migration needed** — analytics computed via SQL over existing tables | Zero risk to append-only integrity. Optional `meta` table for UI prefs only. |
+| DB schema | **No migration needed** — analytics computed via SQL over existing tables | Zero risk to append-only integrity. `alerts` table gained `prevention` column; optional `meta` table for UI prefs only. |
+| Prevention | SELinux MAC enforcement via `chcon` to `etc_t` | Blocks execution at the kernel MAC layer before the command runs. |
 
 ## 4. Phases
 
 ### Phase 1 — Analytics Engine (backend)
-**Status:** Planned for v0.3.0
+**Status:** Shipped v0.2.0
 
-Queries to implement (all SQL, over `commands` + `alerts`):
+Queries implemented (all SQL, over `commands` + `alerts`):
 - Time series: records per hour/day (configurable bucket) → line chart
 - Top commands (normalized: strip args, count) → bar chart
 - Top working directories → bar chart
@@ -56,7 +61,7 @@ Queries to implement (all SQL, over `commands` + `alerts`):
 - Entropy-flagged records count, avg/max duration, exit-code failures → stat cards
 - Activity heatmap (hour × weekday) → calendar heatmap
 
-New routes:
+Routes:
 ```
 GET /api/analytics/summary     → stat cards payload
 GET /api/analytics/timeseries  → ?bucket=hour|day&range=24h|7d|30d|all
@@ -67,21 +72,21 @@ GET /api/analytics/heatmap     → hour×weekday counts
 ```
 
 ### Phase 2 — Dashboard & Charts (frontend)
-**Status:** Planned for v0.3.0
+**Status:** Shipped v0.2.0
 
 Tab layout: **Dashboard · Timeline · Alerts · Remotes · Settings**
 - Dashboard: stat cards row + line chart (activity) + donut (sources) + bar (top commands) + heatmap
-- SVG chart primitives: `lineChart()`, `barChart()`, `donutChart()`, `heatmap()` — ~300 lines, dependency-free
+- SVG chart primitives: `lineChart()`, `barChart()`, `donutChart()`, `heatmap()` — dependency-free
 - Timeline: search, filters (source, shell, date range), pagination, detail row (cwd, exit code, duration, session)
-- Alerts: filter by severity/acked, ack from list, alert detail with samples
+- Alerts: filter by severity/acked, ack from list, alert detail with samples, **prevention column**
 - Responsive CSS, consistent dark theme, keyboard-focusable controls
 
 ### Phase 3 — Reports (backend + frontend)
-**Status:** Planned for v0.3.0
+**Status:** Shipped v0.2.0
 
-- **HTML report** (self-contained): header (range, generated-at, filters), summary stat cards, inline SVG charts, top-commands table, alerts table, full timeline table. Inline CSS → clean print → "Save as PDF" via browser.
+- **HTML report** (self-contained): header (range, generated-at, filters), summary stat cards, inline SVG charts, top-commands table, alerts table with prevention column, full timeline table. Inline CSS → clean print → "Save as PDF" via browser.
 - **CSV export**: filtered records (same filters as timeline).
-- **JSON export**: full structured payload (records + stats + alerts) for machine use.
+- **JSON export**: full structured payload (records + stats + alerts + prevention) for machine use.
 - Routes:
 ```
 GET /api/report?format=html&range=7d&source=all&q=...
@@ -89,7 +94,7 @@ GET /api/report?format=csv|json&range=...&q=...
 ```
 
 ### Phase 4 — Config & Control Plane (backend)
-**Status:** Planned for v0.3.0
+**Status:** Shipped v0.2.0
 
 Extend `config.json` schema:
 ```json
@@ -107,7 +112,7 @@ PUT  /api/config              → validated atomic write
 GET  /api/detectors           → merged rules (built-ins + user)
 PUT  /api/detectors           → save user rule overrides (enable/disable/edit/add)
 POST /api/remotes             → add host {name,host,user,port}
-GET  /api/remotes             → list + per-host record counts (wire existing remotes_for_api)
+GET  /api/remotes             → list + per-host record counts
 DELETE /api/remotes/<name>    → remove host
 POST /api/remotes/<name>/test → SSH connectivity test
 POST /api/remotes/<name>/collect → collect now
@@ -121,7 +126,7 @@ GET  /api/jobs/<id>           → job status/progress
 ```
 
 ### Phase 5 — Settings UI (frontend)
-**Status:** Planned for v0.3.0
+**Status:** Shipped v0.2.0
 
 Settings tab — full command surface without terminal.
 
@@ -138,7 +143,9 @@ Settings tab — full command surface without terminal.
 - Security review: every endpoint stays localhost-only; validate all inputs; no path traversal on export filenames; atomic config writes (write-tmp-then-rename).
 - Slow actions run via job runner (threading) with status polling — never block the HTTP thread.
 - Responsive layout (works on small screens), prefers-reduced-motion respected.
-- Tests: analytics queries, report generation (HTML/CSV/JSON), config CRUD validation, detector rule CRUD, job runner.
+- Prevention column in alerts table + reports export.
+- SELinux enforcement backend wired into detection loop.
+- Tests: analytics queries, report generation (HTML/CSV/JSON), config CRUD validation, detector rule CRUD, job runner, SELinux enforcement actions per severity (48 tests passing).
 
 ### Phase 7 — Docs & Ship (this document)
 - Update `docs/architecture.md`, `docs/usage.md`, `docs/web-upgrade-plan.md` → design record for v0.2.0.
@@ -154,12 +161,14 @@ Settings tab — full command surface without terminal.
 | Slow actions block HTTP thread | Job runner background thread + status endpoint. |
 | Config corruption | Atomic writes + validation + fallback to defaults (same pattern as `load_config`). |
 | Scope creep on UI | Tabbed structure keeps each surface isolated; Settings section maps 1:1 to CLI commands. |
+| SELinux not available on all hosts | `is_available()` guard; degrades gracefully to detective-only mode. |
 
 ## 6. Acceptance Criteria
 
 1. Dashboard renders ≥5 chart types from live DB data, no external assets.
-2. Report tab produces a printable HTML report + CSV + JSON in one click each.
+2. Report tab produces a printable HTML report + CSV + JSON in one click each, including prevention column.
 3. Every CLI command (ingest, hook, win-events, remote, detect, watch, agent, export, search, stats) is triggerable from the UI.
 4. Detector rules and model config editable from UI, persisted to disk, engine still resilient to bad config.
 5. `127.0.0.1` binding unchanged; no CDN/telemetry; existing tests pass; new tests added.
 6. UI usable on mobile width; keyboard navigable.
+7. SELinux enforcement blocks critical/high detections at execution time; degrades gracefully when SELinux is unavailable.
