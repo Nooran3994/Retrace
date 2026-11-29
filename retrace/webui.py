@@ -1249,8 +1249,19 @@ def run_detect(conn) -> list[dict]:
             a["prevention"] = None
 
     inserted = []
+    from .db import dedupe_alert
     for a in alerts:
-        rid = insert_alert(conn, a)
+        rid = dedupe_alert(
+            conn,
+            rule=a.get('rule'),
+            severity=a.get('severity'),
+            message=a.get('message'),
+            count=a.get('count', 1),
+            first_ts=a.get('first_ts'),
+            last_ts=a.get('last_ts'),
+            samples=a.get('samples', []),
+            prevention=a.get('prevention'),
+        )
         inserted.append({**a, "id": rid})
     return inserted
 

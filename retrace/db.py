@@ -49,7 +49,6 @@ CREATE TABLE IF NOT EXISTS alerts (
 
 CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts (ts);
 CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts (severity);
-
 """
 
 
@@ -64,7 +63,11 @@ def default_db_path() -> Path:
 
 
 def connect(db_path=None) -> sqlite3.Connection:
-    """Open (creating if needed) the Retrace database with locked perms."""
+    """Open (creating if needed) the Retrace database with locked perms.
+
+    Also performs idempotent schema migrations so existing databases
+    gain any columns added after their creation (e.g. alerts.prevention).
+    """
     path = Path(db_path) if db_path else default_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
@@ -77,6 +80,15 @@ def connect(db_path=None) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.executescript(SCHEMA)
     conn.commit()
+
+    # --- Idempotent column migrations -------------------------------------
+    # Existing databases created before the `prevention` column was added
+    # to the alerts table will fail on INSERT/SELECT without this.
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(alerts)").fetchall()}
+    if "prevention" not in cols:
+        conn.execute("ALTER TABLE alerts ADD COLUMN prevention TEXT")
+        conn.commit()
+
     return conn
 
 
@@ -215,3 +227,75 @@ def vacuum(db_path=None) -> dict:
         return {"before_bytes": before, "after_bytes": after, "freed": max(0, before - after)}
     finally:
         conn.close()
+
+# ---------------------------------------------------------------------------
+# Alert deduplication (Phase 1: Alert Core)
+# ---------------------------------------------------------------------------
+
+DEDUP_WINDOW_SECONDS = 300  # 5 minutes: same rule+severity within this window = one alert
+
+
+def dedupe_alert(
+    conn,
+    *,
+    rule: str,
+    severity: str,
+    message: str,
+    count: int = 1,
+    first_ts: float | None = None,
+    last_ts: float | None = None,
+    samples: list[str] | None = None,
+    prevention: str | None = None,
+    dedup_window: int = DEDUP_WINDOW_SECONDS,
+) -> str:
+    """Insert or deduplicate an alert.
+
+    If an alert with the same rule+severity exists within ``dedup_window``
+    seconds, increment ``count``, update ``last_ts``, merge ``samples``,
+    and refresh ``prevention``.  Otherwise insert a new row.
+
+    Returns the alert id.
+    """
+    import json as _json
+    import uuid
+
+    now = time.time()
+    first_ts = first_ts if first_ts is not None else now
+    last_ts = last_ts if last_ts is not None else now
+    samples = samples or []
+
+    cutoff = now - dedup_window
+
+    existing = conn.execute(
+        "SELECT id, count, samples, first_ts, prevention FROM alerts "
+        "WHERE rule = ? AND severity = ? AND last_ts >= ? ORDER BY last_ts DESC LIMIT 1",
+        (rule, severity, cutoff),
+    ).fetchone()
+
+    if existing:
+        eid, ecount, esamples_json, efirst_ts, eprevention = existing
+        existing_samples: list[str] = []
+        if esamples_json:
+            try:
+                existing_samples = _json.loads(esamples_json)
+            except Exception:
+                existing_samples = []
+        merged_samples = list(dict.fromkeys(existing_samples + samples))[:5]
+        merged_first_ts = min(efirst_ts or first_ts, first_ts)
+        merged_prevention = prevention if eprevention is None else eprevention
+
+        conn.execute(
+            "UPDATE alerts SET count = ?, last_ts = ?, samples = ?, first_ts = ?, prevention = ? WHERE id = ?",
+            (ecount + count, last_ts, _json.dumps(merged_samples), merged_first_ts, merged_prevention, eid),
+        )
+        conn.commit()
+        return eid
+
+    rid = uuid.uuid4().hex[:12]
+    conn.execute(
+        "INSERT INTO alerts (id, ts, rule, severity, message, count, first_ts, last_ts, samples, acked, prevention) "
+        "VALUES (?,?,?,?,?,?,?,?,?,0,?)",
+        (rid, now, rule, severity, message, count, first_ts, last_ts, _json.dumps(samples), prevention),
+    )
+    conn.commit()
+    return rid
