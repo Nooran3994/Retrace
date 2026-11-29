@@ -323,6 +323,39 @@ class WebUITestCase(unittest.TestCase):
         self.assertIn("Retrace Report", body)
 
     # ------------------------------------------------------------------
+    # Report UI data contract (feeds the Report tab stats + preview)
+    # ------------------------------------------------------------------
+    def test_report_ui_overview_shape(self):
+        status, data = self._request_json("GET", "/api/report?format=json&days=7")
+        self.assertEqual(status, 200)
+        o = data["overview"]
+        for key in ("total", "hosts", "sessions", "alerts_open", "failures", "by_source", "by_shell"):
+            self.assertIn(key, o, f"overview missing key: {key}")
+        self.assertIsInstance(o["by_source"], dict)
+        self.assertIsInstance(o["by_shell"], dict)
+
+    def test_report_ui_top_commands_shape(self):
+        status, data = self._request_json("GET", "/api/report?format=json&days=30")
+        self.assertEqual(status, 200)
+        top = data["top_commands"]
+        self.assertIsInstance(top, list)
+        for item in top:
+            self.assertIn("command", item)
+            self.assertIn("count", item)
+            self.assertIsInstance(item["count"], int)
+
+    def test_report_ui_empty_db_zero_shapes(self):
+        # Fresh in-memory DB has no rows — report must still return zeroed shapes.
+        status, data = self._request_json("GET", "/api/report?format=json&days=7")
+        self.assertEqual(status, 200)
+        o = data["overview"]
+        self.assertEqual(o["total"], 0)
+        self.assertEqual(o["failures"], 0)
+        self.assertEqual(len(data["series"]), 8)  # zero-filled 7 days + today
+        self.assertEqual(data["top_commands"], [])
+        self.assertEqual(data["usage"]["items"], [])
+
+    # ------------------------------------------------------------------
     # 404
     # ------------------------------------------------------------------
     def test_unknown_route_404(self):

@@ -227,13 +227,13 @@ PAGE = """<!doctype html>
       <option value="json">JSON (full payload)</option>
     </select>
     <button onclick="downloadReport()">⬇ Download report</button>
+    <button onclick="previewReport()">Preview in new tab</button>
     <span class="muted" id="report-msg"></span>
   </div>
+  <div id="report-stats" class="stats" style="margin-bottom:14px"></div>
   <div class="card">
-    <h2>Report preview <span class="hint">opens in a new tab — Ctrl+P to save as PDF</span></h2>
-    <div class="toolbar">
-      <button onclick="previewReport()">Preview in new tab</button>
-    </div>
+    <h2>Report preview <span class="hint">live data — opens in new tab for print/PDF</span></h2>
+    <div id="report-preview" style="max-height:520px;overflow:auto;margin-top:10px"></div>
     <p class="muted" style="margin-top:8px;font-size:12px">The HTML report is fully self-contained (inline CSS + inline SVG) — it renders offline and prints cleanly to PDF. CSV gives the raw filtered records; JSON gives the complete analytics payload for scripting.</p>
   </div>
 </div>
@@ -631,10 +631,39 @@ async function doVacuum(){
 async function loadReports(){
   try {
     const days = parseInt($("report-days").value, 10);
-    const fmt = $("report-format").value;
+    $("report-stats").innerHTML = '<div class="empty">Loading…</div>';
+    $("report-preview").innerHTML = "";
     $("report-msg").textContent = "";
+    const d = await j("/api/report?format=json&days=" + days);
+    const o = d.overview || {};
+    const cards = [
+      ["records", o.total || 0, "last " + days + " days"],
+      ["hosts", o.hosts || 0, "distinct hosts"],
+      ["sessions", o.sessions || 0, "sessions"],
+      ["alerts", o.alerts_open || 0, "open alerts"],
+      ["failures", o.failures || 0, "failed commands"],
+      ["sources", Object.keys(o.by_source || {}).length, "sources"]
+    ];
+    $("report-stats").innerHTML = cards.map(c =>
+      '<div class="stat"><div class="n">' + c[1] + '</div><div class="l">' + c[0] + '</div>' +
+      '<div class="sub">' + c[2] + '</div></div>'
+    ).join("");
+    const top = d.top_commands || [];
+    if (top.length){
+      $("report-preview").innerHTML =
+        '<h2 style="font-size:12px;margin:14px 0 6px">Top commands</h2>' +
+        '<table><thead><tr><th>#</th><th>Command</th><th class="num">Count</th></tr></thead><tbody>' +
+        top.map((t,i) => "<tr><td>" + (i+1) + "</td><td class='cmd'>" + esc(t.command) + "</td><td class='num'>" + t.count + "</td></tr>").join("") +
+        "</tbody></table>";
+    } else {
+      $("report-preview").innerHTML = '<div class="empty">No commands in range.</div>';
+    }
     bump("reports");
-  } catch (e) { $("report-msg").textContent = "error: " + e.message; }
+  } catch (e) {
+    $("report-stats").innerHTML = '<div class="empty">Error loading report.</div>';
+    $("report-preview").innerHTML = "";
+    $("report-msg").textContent = "error: " + e.message;
+  }
 }
 
 function reportUrl(){
@@ -843,7 +872,7 @@ switchTab("dashboard");
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "RetraceUI/0.2"
+    server_version = "RetraceUI/0.2.0"
 
     def log_message(self, fmt, *args):  # keep stdout clean
         pass
