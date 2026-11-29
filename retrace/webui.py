@@ -18,7 +18,14 @@ Routes:
   GET  /api/analytics/dashboard   → everything the dashboard charts need
   GET  /api/records               → recent records (?limit=, ?q=)
   GET  /api/alerts                → persisted alerts (?since=minutes)
+  GET  /api/config                → current settings config
+  PUT  /api/config                → update settings config
+  GET  /api/detectors             → detector rules
+  PUT  /api/detectors             → update a detector rule
   GET  /api/remotes               → registered remote hosts
+  POST /api/remotes               → add a remote host
+  DELETE /api/remotes             → remove a remote host (body: {name})
+  DELETE /api/remotes/<name>      → remove a remote host by name
   GET  /api/detect                → run detectors now, persist, return alerts
   POST /api/alerts/ack            → acknowledge alert {id}
   GET  /api/report                → report export (?format=html|csv|json&days=)
@@ -736,7 +743,7 @@ async function testDetector(){
 }
 async function toggleDetector(name){
   try {
-    await j("/api/settings/detectors/update", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: name, patch: {enabled: false}})});
+    await j("/api/settings/detectors/update", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: name, patch: {enabled: false}})} );
     loadSettings();
   } catch (e) { $("settings-msg").textContent = "error: " + e.message; }
 }
@@ -884,6 +891,12 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/alerts":
                 since_min = int(qs.get("since", ["1440"])[0])
                 self._json(alerts_for_api(conn, since_minutes=since_min))
+            elif path == "/api/config":
+                from . import settings
+                self._json(settings.get_config())
+            elif path == "/api/detectors":
+                from . import settings
+                self._json(settings.get_detectors())
             elif path == "/api/remotes":
                 self._json(remotes_for_api(conn))
             elif path == "/api/detect":
@@ -940,6 +953,12 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(length) or b"{}")
                 ack_alert(conn, body.get("id"))
                 self._json({"ok": True})
+            elif parsed.path == "/api/remotes":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                from . import settings
+                self._json(settings.add_remote(body.get("name", ""), body.get("host", ""),
+                                              body.get("user", ""), int(body.get("port", 22) or 22)))
             elif parsed.path.startswith("/api/maintenance/retain"):
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length) or b"{}")
@@ -1018,6 +1037,47 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "not found"}, 404)
         except Exception as exc:
             import traceback as _tb; _tb.print_exc()
+            self._json({"error": type(exc).__name__}, 500)
+        finally:
+            conn.close()
+
+    def do_PUT(self):
+        parsed = urlparse(self.path)
+        conn = connect()
+        try:
+            if parsed.path == "/api/config":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                from . import settings
+                self._json(settings.update_config(body.get("patch", body)))
+            elif parsed.path == "/api/detectors":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                from . import settings
+                self._json(settings.update_detector(body.get("name", ""), body.get("patch", {})))
+            else:
+                self._json({"error": "not found"}, 404)
+        except Exception as exc:
+            self._json({"error": type(exc).__name__}, 500)
+        finally:
+            conn.close()
+
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        conn = connect()
+        try:
+            if parsed.path == "/api/remotes":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                from . import settings
+                self._json(settings.remove_remote(body.get("name", "")))
+            elif parsed.path.startswith("/api/remotes/"):
+                name = parsed.path.rsplit("/", 1)[-1]
+                from . import settings
+                self._json(settings.remove_remote(name))
+            else:
+                self._json({"error": "not found"}, 404)
+        except Exception as exc:
             self._json({"error": type(exc).__name__}, 500)
         finally:
             conn.close()
