@@ -44,11 +44,14 @@ CREATE TABLE IF NOT EXISTS alerts (
     last_ts     REAL,
     samples     TEXT,
     acked       INTEGER DEFAULT 0,
-    prevention  TEXT
+    prevention  TEXT,
+    snoozed_until REAL,                    -- Phase 2: snooze expiry (epoch seconds)
+    resolved    INTEGER DEFAULT 0          -- Phase 2: resolved flag
 );
 
 CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts (ts);
 CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts (severity);
+CREATE INDEX IF NOT EXISTS idx_alerts_state ON alerts (resolved, snoozed_until);
 """
 
 
@@ -66,7 +69,8 @@ def connect(db_path=None) -> sqlite3.Connection:
     """Open (creating if needed) the Retrace database with locked perms.
 
     Also performs idempotent schema migrations so existing databases
-    gain any columns added after their creation (e.g. alerts.prevention).
+    gain any columns added after their creation (e.g. alerts.prevention,
+    alerts.snoozed_until, alerts.resolved).
     """
     path = Path(db_path) if db_path else default_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -82,12 +86,14 @@ def connect(db_path=None) -> sqlite3.Connection:
     conn.commit()
 
     # --- Idempotent column migrations -------------------------------------
-    # Existing databases created before the `prevention` column was added
-    # to the alerts table will fail on INSERT/SELECT without this.
     cols = {row[1] for row in conn.execute("PRAGMA table_info(alerts)").fetchall()}
     if "prevention" not in cols:
         conn.execute("ALTER TABLE alerts ADD COLUMN prevention TEXT")
-        conn.commit()
+    if "snoozed_until" not in cols:
+        conn.execute("ALTER TABLE alerts ADD COLUMN snoozed_until REAL")
+    if "resolved" not in cols:
+        conn.execute("ALTER TABLE alerts ADD COLUMN resolved INTEGER DEFAULT 0")
+    conn.commit()
 
     return conn
 
@@ -228,6 +234,7 @@ def vacuum(db_path=None) -> dict:
     finally:
         conn.close()
 
+
 # ---------------------------------------------------------------------------
 # Alert deduplication (Phase 1: Alert Core)
 # ---------------------------------------------------------------------------
@@ -257,7 +264,6 @@ def dedupe_alert(
     Returns the alert id.
     """
     import json as _json
-    import uuid
 
     now = time.time()
     first_ts = first_ts if first_ts is not None else now
@@ -296,6 +302,102 @@ def dedupe_alert(
         "INSERT INTO alerts (id, ts, rule, severity, message, count, first_ts, last_ts, samples, acked, prevention) "
         "VALUES (?,?,?,?,?,?,?,?,?,0,?)",
         (rid, now, rule, severity, message, count, first_ts, last_ts, _json.dumps(samples), prevention),
+    )
+    conn.commit()
+    return rid
+
+
+# ---------------------------------------------------------------------------
+# Alert workflow (Phase 2: Alert Workflow & Triage)
+# ---------------------------------------------------------------------------
+
+def snooze_alert(conn, alert_id: str | None, minutes: int) -> None:
+    """Snooze an alert for ``minutes`` minutes. No-op if id is missing."""
+    if not alert_id:
+        return
+    until = time.time() + minutes * 60
+    conn.execute(
+        "UPDATE alerts SET snoozed_until = ? WHERE id = ?",
+        (until, alert_id),
+    )
+    conn.commit()
+
+
+def resolve_alert(conn, alert_id: str | None) -> None:
+    """Mark an alert as resolved. No-op if id is missing."""
+    if not alert_id:
+        return
+    conn.execute(
+        "UPDATE alerts SET resolved = 1 WHERE id = ?",
+        (alert_id,),
+    )
+    conn.commit()
+
+
+def ack_alert(conn, alert_id: str | None) -> None:
+    """Acknowledge an alert. No-op if id is missing."""
+    if not alert_id:
+        return
+    conn.execute("UPDATE alerts SET acked=1 WHERE id=?", (alert_id,))
+    conn.commit()
+
+
+def alerts_for_api(
+    conn,
+    since_minutes: int = 1440,
+    include_resolved: bool = False,
+) -> list[dict]:
+    """Return alerts for the API.
+
+    By default excludes resolved alerts and alerts currently in snooze
+    (snoozed_until in the future). Set ``include_resolved=True`` to see
+    everything (used by the audit/bulk views).
+    """
+    since = time.time() - since_minutes * 60
+    now = time.time()
+    if include_resolved:
+        rows = conn.execute(
+            "SELECT id, ts, rule, severity, message, count, first_ts, last_ts, "
+            "acked, prevention, snoozed_until, resolved "
+            "FROM alerts WHERE ts >= ? ORDER BY ts DESC LIMIT 200",
+            (since,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT id, ts, rule, severity, message, count, first_ts, last_ts, "
+            "acked, prevention, snoozed_until, resolved "
+            "FROM alerts "
+            "WHERE ts >= ? AND resolved = 0 AND (snoozed_until IS NULL OR snoozed_until <= ?) "
+            "ORDER BY ts DESC LIMIT 200",
+            (since, now),
+        ).fetchall()
+    cols = [
+        "id", "ts", "rule", "severity", "message", "count",
+        "first_ts", "last_ts", "acked", "prevention",
+        "snoozed_until", "resolved",
+    ]
+    return [dict(zip(cols, r)) for r in rows]
+
+
+def insert_alert(conn, alert: dict) -> str:
+    import uuid
+
+    rid = uuid.uuid4().hex[:12]
+    conn.execute(
+        "INSERT INTO alerts (id, ts, rule, severity, message, count, first_ts, last_ts, samples, acked, prevention) "
+        "VALUES (?,?,?,?,?,?,?,?,?,0,?)",
+        (
+            rid,
+            time.time(),
+            alert.get("rule"),
+            alert.get("severity"),
+            alert.get("message"),
+            alert.get("count", 1),
+            alert.get("first_ts"),
+            alert.get("last_ts"),
+            json.dumps(alert.get("samples", [])),
+            alert.get("prevention"),
+        ),
     )
     conn.commit()
     return rid

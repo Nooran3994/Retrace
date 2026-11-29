@@ -47,7 +47,9 @@ def _seed(conn: sqlite3.Connection) -> None:
             last_ts     REAL,
             samples     TEXT,
             acked       INTEGER DEFAULT 0,
-            prevention  TEXT
+            prevention  TEXT,
+            snoozed_until REAL,
+            resolved    INTEGER DEFAULT 0
         );
         """
     )
@@ -63,11 +65,11 @@ def _seed(conn: sqlite3.Connection) -> None:
         ],
     )
     conn.executemany(
-        "INSERT INTO alerts VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO alerts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         [
-            ("a1", now + 10, "sudo-use", "high", "sudo used", 1, now + 10, now + 10, None, 0, "kill_session:ok; deny:ok"),
-            ("a2", now + 11, "high-entropy", "critical", "secret flagged", 1, now + 11, now + 11, None, 1, None),
-            ("a3", now + 12, "network-scan", "medium", "port scan detected", 1, now + 12, now + 12, None, 0, "deny:ok"),
+            ("a1", now + 10, "sudo-use", "high", "sudo used", 1, now + 10, now + 10, None, 0, "kill_session:ok; deny:ok", None, 0),
+            ("a2", now + 11, "high-entropy", "critical", "secret flagged", 1, now + 11, now + 11, None, 1, None, None, 0),
+            ("a3", now + 12, "network-scan", "medium", "port scan detected", 1, now + 12, now + 12, None, 0, "deny:ok", None, 0),
         ],
     )
     conn.commit()
@@ -249,7 +251,9 @@ def _seed_schema_only(conn: sqlite3.Connection) -> None:
             last_ts     REAL,
             samples     TEXT,
             acked       INTEGER DEFAULT 0,
-            prevention  TEXT
+            prevention  TEXT,
+            snoozed_until REAL,
+            resolved    INTEGER DEFAULT 0
         );
         """
     )

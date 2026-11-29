@@ -56,6 +56,11 @@ class WebUITestCase(unittest.TestCase):
         cls._conn_patcher = patch.object(webui, "connect", lambda *a, **k: connect(":memory:"))
         cls._conn_patcher.start()
 
+        # Patch settings.connect too, so background jobs (action_detect, etc.)
+        # also hit the in-memory DB instead of the real one.
+        cls._settings_conn_patcher = patch.object(settings_mod, "connect", lambda *a, **k: connect(":memory:"))
+        cls._settings_conn_patcher.start()
+
         # Patch config path -> temp file. models.load_config reads
         # models.config_path at call time, so patch there.
         cls._config_patcher = patch(
@@ -107,6 +112,7 @@ class WebUITestCase(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls._conn_patcher.stop()
+        cls._settings_conn_patcher.stop()
         cls._config_patcher.stop()
         cls._detectors_patcher.stop()
         cls._load_patcher.stop()
@@ -288,6 +294,36 @@ class WebUITestCase(unittest.TestCase):
         status, data = self._request_json("GET", "/api/jobs/does-not-exist")
         self.assertEqual(status, 200)
         self.assertIn("error", data)
+
+    # ------------------------------------------------------------------
+    # Alerts — workflow (Phase 2)
+    # ------------------------------------------------------------------
+    def test_alert_ack(self):
+        status, data = self._request_json("POST", "/api/alerts/ack", {"id": "alert-1"})
+        self.assertEqual(status, 200)
+        self.assertTrue(data.get("ok"))
+
+    def test_alert_snooze(self):
+        status, data = self._request_json("POST", "/api/alerts/snooze", {"id": "alert-1", "minutes": 60})
+        self.assertEqual(status, 200)
+        self.assertTrue(data.get("ok"))
+
+    def test_alert_resolve(self):
+        status, data = self._request_json("POST", "/api/alerts/resolve", {"id": "alert-1"})
+        self.assertEqual(status, 200)
+        self.assertTrue(data.get("ok"))
+
+    def test_alert_bulk_ack(self):
+        status, data = self._request_json("POST", "/api/alerts/bulk-ack", {"ids": ["a1", "a2", "a3"]})
+        self.assertEqual(status, 200)
+        self.assertTrue(data.get("ok"))
+        self.assertEqual(data.get("count"), 3)
+
+    def test_alert_bulk_resolve(self):
+        status, data = self._request_json("POST", "/api/alerts/bulk-resolve", {"ids": ["a1", "a2"]})
+        self.assertEqual(status, 200)
+        self.assertTrue(data.get("ok"))
+        self.assertEqual(data.get("count"), 2)
 
     # ------------------------------------------------------------------
     # Reports — raw body string assertions

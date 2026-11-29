@@ -5,19 +5,17 @@ CDN, no telemetry. The entire frontend is a single self-contained
 HTML page served from memory. Data never leaves the machine.
 
 The UI is a tabbed single-page app:
-  Dashboard  — stat cards + dependency-free SVG charts (activity
-               heatmap, hourly/weekday profiles, command usage,
-               top commands, daily time series)
+  Dashboard  — stat cards + dependency-free SVG charts
   Timeline   — searchable command history
-  Alerts     — persisted alerts, run detectors, acknowledge
-  Remotes    — registered remote hosts (Phase 4 adds management)
+  Alerts     — persisted alerts, run detectors, acknowledge, snooze, resolve
+  Remotes    — registered remote hosts
 
 Routes:
   GET  /                          → the UI (HTML)
   GET  /api/stats                 → aggregate stats (legacy)
   GET  /api/analytics/dashboard   → everything the dashboard charts need
   GET  /api/records               → recent records (?limit=, ?q=)
-  GET  /api/alerts                → persisted alerts (?since=minutes)
+  GET  /api/alerts                → persisted alerts (?since=minutes, ?include_resolved=1)
   GET  /api/config                → current settings config
   PUT  /api/config                → update settings config
   GET  /api/detectors             → detector rules
@@ -28,6 +26,10 @@ Routes:
   DELETE /api/remotes/<name>      → remove a remote host by name
   GET  /api/detect                → run detectors now, persist, return alerts
   POST /api/alerts/ack            → acknowledge alert {id}
+  POST /api/alerts/snooze         → snooze alert {id} for {minutes}
+  POST /api/alerts/resolve        → resolve alert {id}
+  POST /api/alerts/bulk-ack       → acknowledge multiple {ids: [...]}
+  POST /api/alerts/bulk-resolve   → resolve multiple {ids: [...]}
   GET  /api/report                → report export (?format=html|csv|json&days=)
 """
 
@@ -41,7 +43,10 @@ _dashboard_cache = {"ts": 0.0, "days": 0, "data": None}
 _DASH_TTL = 300.0
 from urllib.parse import urlparse, parse_qs
 
-from .db import connect, default_db_path, retain, db_stats, vacuum
+from .db import (
+    connect, default_db_path, retain, db_stats, vacuum,
+    dedupe_alert, snooze_alert, resolve_alert, ack_alert,
+)
 
 PAGE = """<!doctype html>
 <html lang="en">
@@ -56,6 +61,7 @@ PAGE = """<!doctype html>
     --crit: #ff5c5c; --high: #ff9f43; --med: #ffd166; --info: #4f8cff;
     --ok: #6fdc8c; --border: #232a3a;
     --prev: #9b5de5;
+    --snooze: #b39ddb; --resolved: #5c6b7a;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { background: var(--bg); color: var(--text); font: 14px/1.5 ui-monospace, "Cascadia Mono", Consolas, monospace; padding: 20px 24px; }
@@ -99,6 +105,11 @@ PAGE = """<!doctype html>
   .sev.info { background: #1d2a3a; color: var(--info); }
   .prev { font-size: 10px; padding: 2px 6px; border-radius: 8px; text-transform: uppercase; font-weight: 600; background: #2a1b3a; color: var(--prev); }
   .prev.none { background: #1a1f2b; color: var(--muted); }
+  .state { font-size: 10px; padding: 2px 6px; border-radius: 8px; text-transform: uppercase; font-weight: 600; }
+  .state.open { background: #3a1d1d; color: var(--crit); }
+  .state.acked { background: #3a3320; color: var(--med); }
+  .state.snoozed { background: #2a1b4a; color: var(--snooze); }
+  .state.resolved { background: #1b2a2a; color: var(--resolved); }
   input[type=search], select { background: var(--panel2); border: 1px solid #2a3245; color: var(--text); padding: 6px 10px; border-radius: 6px; font: inherit; }
   input[type=search] { width: 220px; }
   button { background: var(--panel2); border: 1px solid #2a3245; color: var(--text); padding: 6px 12px; border-radius: 6px; cursor: pointer; font: inherit; }
@@ -106,7 +117,7 @@ PAGE = """<!doctype html>
   .alert { display: flex; gap: 10px; padding: 8px 10px; border-radius: 8px; margin-bottom: 6px; background: var(--panel2); align-items: baseline; }
   .alert .msg { flex: 1; }
   .alert .ts { color: var(--muted); font-size: 11px; white-space: nowrap; }
-  .alert.acked { opacity: .45; }
+  .alert.acked { opacity: .6; }
   .muted { color: var(--muted); }
   .empty { color: var(--muted); padding: 16px; text-align: center; }
   .toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
@@ -198,6 +209,7 @@ PAGE = """<!doctype html>
 <div class="tabpane" id="tab-alerts">
   <div class="toolbar">
     <button onclick="runDetect()">Run detectors now</button>
+    <button onclick="bulkResolve()">Resolve all open</button>
     <span class="muted">Detectors scan recent commands for risky patterns (secrets, destructive ops, sudo).</span>
     <span class="muted">SELinux AVC denials from /var/log/audit/audit.log are also surfaced.</span>
   </div>
@@ -571,6 +583,14 @@ async function loadRecords(){
   } catch (e) { $("refresh").textContent = "error: " + e.message; }
 }
 
+function stateBadge(al){
+  if (al.resolved) return '<span class="state resolved">resolved</span>';
+  if (al.snoozed_until && Date.now() < new Date(al.snoozed_until * 1000).getTime())
+    return '<span class="state snoozed">snoozed</span>';
+  if (al.acked) return '<span class="state acked">acked</span>';
+  return '<span class="state open">open</span>';
+}
+
 async function loadAlerts(){
   try {
     const a = await j("/api/alerts");
@@ -579,29 +599,17 @@ async function loadAlerts(){
     box.innerHTML = a.map(al =>
       '<div class="alert ' + (al.acked ? "acked" : "") + '" id="al-' + al.id + '">' +
       '<span class="sev ' + al.severity + '">' + al.severity + "</span>" +
+      stateBadge(al) +
       '<span class="prev ' + (al.prevention ? "applied" : "none") + '">' + (al.prevention ? "prevented" : "—") + "</span>" +
       "<div class='msg'><b>" + esc(al.rule) + "</b> — " + esc(al.message) +
       (al.count > 1 ? " <span class='muted'>(×" + al.count + ")</span>" : "") +
       (al.prevention ? " <span class='muted'>[" + esc(al.prevention) + "]</span>" : "") + "</div>" +
       "<span class='ts'>" + fmt(al.last_ts) + "</span>" +
-      (al.acked ? "" : '<button data-ack="' + al.id + '">ack</button>') +
+      (al.acked || al.resolved ? "" : '<button data-ack="' + al.id + '">ack</button>') +
+      (al.resolved ? "" : '<button data-snooze="' + al.id + '" data-min="60">snooze 1h</button>') +
+      (al.resolved ? "" : '<button data-resolve="' + al.id + '">resolve</button>') +
       "</div>").join("");
     bump("alerts");
-  } catch (e) { $("refresh").textContent = "error: " + e.message; }
-}
-
-async function loadRemotes(){
-  try {
-    const r = await j("/api/remotes");
-    const box = $("remotes");
-    if (!r.length){
-      box.innerHTML = '<div class="card"><div class="empty">No remotes configured yet.<br><span class="muted">Remote host management arrives in Phase 4 (Settings UI).</span></div></div>';
-      bump("remotes"); return;
-    }
-    box.innerHTML = '<div class="card"><table><thead><tr><th>Name</th><th>Host</th><th>User</th><th>Port</th><th>Records</th></tr></thead><tbody>' +
-      r.map(x => "<tr><td>" + esc(x.name || "—") + "</td><td>" + esc(x.host) + "</td><td>" + esc(x.user || "—") + "</td><td>" + x.port + "</td><td>" + x.records + "</td></tr>").join("") +
-      "</tbody></table></div>";
-    bump("remotes");
   } catch (e) { $("refresh").textContent = "error: " + e.message; }
 }
 
@@ -611,16 +619,37 @@ async function runDetect(){
   $("refresh").textContent = "detectors ran — " + a.length + " new alert(s)";
 }
 
+async function bulkResolve(){
+  try {
+    await j("/api/alerts/bulk-resolve", {method: "POST"});
+    loadAlerts();
+    $("refresh").textContent = "all open alerts resolved";
+  } catch (e) { $("refresh").textContent = "error: " + e.message; }
+}
+
 async function ack(id){
   await j("/api/alerts/ack", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({id: id})});
+  loadAlerts();
+}
+
+async function snooze(id, minutes){
+  await j("/api/alerts/snooze", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({id: id, minutes: minutes})});
+  loadAlerts();
+}
+
+async function resolve(id){
+  await j("/api/alerts/resolve", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({id: id})});
   loadAlerts();
 }
 
 document.addEventListener("click", e => {
   const b = e.target.closest ? e.target.closest("button[data-ack]") : null;
   if (b) ack(b.dataset.ack);
+  const s = e.target.closest ? e.target.closest("button[data-snooze]") : null;
+  if (s) snooze(s.dataset.snooze, parseInt(s.dataset.min, 10));
+  const r = e.target.closest ? e.target.closest("button[data-resolve]") : null;
+  if (r) resolve(r.dataset.resolve);
 });
-
 
 async function loadMaint(){
   try {
@@ -951,7 +980,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(records_for_api(conn, limit=limit, q=q))
             elif path == "/api/alerts":
                 since_min = int(qs.get("since", ["1440"])[0])
-                self._json(alerts_for_api(conn, since_minutes=since_min))
+                include_resolved = qs.get("include_resolved", ["0"])[0] == "1"
+                self._json(alerts_for_api(conn, since_minutes=since_min, include_resolved=include_resolved))
             elif path == "/api/config":
                 from . import settings
                 self._json(settings.get_config())
@@ -1014,6 +1044,31 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(length) or b"{}")
                 ack_alert(conn, body.get("id"))
                 self._json({"ok": True})
+            elif parsed.path == "/api/alerts/snooze":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                minutes = int(body.get("minutes", 60))
+                snooze_alert(conn, body.get("id"), minutes)
+                self._json({"ok": True})
+            elif parsed.path == "/api/alerts/resolve":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                resolve_alert(conn, body.get("id"))
+                self._json({"ok": True})
+            elif parsed.path == "/api/alerts/bulk-ack":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                ids = body.get("ids", [])
+                for aid in ids:
+                    ack_alert(conn, aid)
+                self._json({"ok": True, "count": len(ids)})
+            elif parsed.path == "/api/alerts/bulk-resolve":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                ids = body.get("ids", [])
+                for aid in ids:
+                    resolve_alert(conn, aid)
+                self._json({"ok": True, "count": len(ids)})
             elif parsed.path == "/api/remotes":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length) or b"{}")
@@ -1249,7 +1304,6 @@ def run_detect(conn) -> list[dict]:
             a["prevention"] = None
 
     inserted = []
-    from .db import dedupe_alert
     for a in alerts:
         rid = dedupe_alert(
             conn,
@@ -1299,13 +1353,6 @@ def insert_alert(conn, alert: dict) -> str:
     )
     conn.commit()
     return rid
-
-
-def ack_alert(conn, alert_id: str | None) -> None:
-    if not alert_id:
-        return
-    conn.execute("UPDATE alerts SET acked=1 WHERE id=?", (alert_id,))
-    conn.commit()
 
 
 def remotes_for_api(conn) -> list[dict]:
