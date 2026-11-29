@@ -503,3 +503,117 @@ def detect_selinux(
 
     alerts.sort(key=lambda a: -a["last_ts"])
     return alerts
+
+# ---------------------------------------------------------------------------
+# Shannon entropy scoring — detect high-entropy tokens (encoded secrets,
+# base64 payloads, obfuscated commands) that regex alone may miss
+# ---------------------------------------------------------------------------
+
+import math
+from collections import Counter
+
+CONFIDENCE_THRESHOLD = 0.5  # alerts below this are suppressed
+
+
+def shannon_entropy(text: str) -> float:
+    """Shannon entropy in bits per character. Higher = more random/encoded."""
+    if not text:
+        return 0.0
+    counts = Counter(text)
+    length = len(text)
+    entropy = 0.0
+    for count in counts.values():
+        p = count / length
+        entropy -= p * math.log2(p)
+    return entropy
+
+
+def _entropy_hits(command: str) -> list[tuple[str, float]]:
+    """Find whitespace-delimited tokens with high entropy (>4.5 bits/char)."""
+    hits = []
+    for token in command.split():
+        clean = token.strip("'\"`()[]{}<>")
+        if len(clean) < 8:
+            continue
+        ent = shannon_entropy(clean)
+        if ent > 4.5:
+            hits.append((clean, ent))
+    return hits
+
+
+def _rule_confidence(rule: dict[str, Any], command: str) -> float:
+    """Combine regex match certainty with entropy signal."""
+    base = 0.8  # regex match is decent evidence
+    if _entropy_hits(command):
+        base = min(1.0, base + 0.15)
+    return base
+
+
+def filter_by_confidence(
+    alerts: list[dict[str, Any]],
+    rules: list[dict[str, Any]],
+    threshold: float = CONFIDENCE_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """Drop alerts whose confidence falls below threshold."""
+    rule_by_name = {r["name"]: r for r in rules}
+    kept = []
+    for alert in alerts:
+        rule = rule_by_name.get(alert["rule"], {})
+        sample = alert["samples"][0] if alert.get("samples") else ""
+        conf = _rule_confidence(rule, sample)
+        if conf >= threshold:
+            alert["confidence"] = round(conf, 2)
+            kept.append(alert)
+    return kept
+
+
+# ---------------------------------------------------------------------------
+# Entropy-based built-in rules
+# ---------------------------------------------------------------------------
+
+BUILTIN_RULES.extend(
+    [
+        {
+            "name": "high-entropy-token",
+            "severity": "medium",
+            "description": "High-entropy token in command (possible encoded secret or payload)",
+            "match": r"[A-Za-z0-9+/=]{20,}",
+            "window_s": None,
+            "threshold": 1,
+            "message": "High-entropy token: '{}'",
+        },
+        {
+            "name": "base64-payload",
+            "severity": "high",
+            "description": "Base64-encoded blob piped to interpreter — possible obfuscated payload",
+            "match": r"(?i)(base64\s+-d|echo\s+[A-Za-z0-9+/=]{30,}\s*\|\s*(ba)?sh\b)",
+            "window_s": None,
+            "threshold": 1,
+            "message": "Base64 payload: '{}'",
+        },
+    ]
+)
+
+
+# ---------------------------------------------------------------------------
+# Updated detect() with confidence filtering
+# ---------------------------------------------------------------------------
+
+
+def detect(
+    conn,
+    since_minutes: int = 60,
+    limit: int = 2000,
+    min_confidence: float = CONFIDENCE_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """Pull recent rows from the DB, run the rule engine, and filter by confidence."""
+    since = time.time() - since_minutes * 60
+    rows = conn.execute(
+        "SELECT ts, command, duration_ms, source, shell FROM commands "
+        "WHERE ts >= ? ORDER BY ts DESC LIMIT ?",
+        (since, limit),
+    ).fetchall()
+    cols = ["ts", "command", "duration_ms", "source", "shell"]
+    alerts = evaluate([dict(zip(cols, r)) for r in rows])
+    rules = load_rules()
+    return filter_by_confidence(alerts, rules, threshold=min_confidence)
